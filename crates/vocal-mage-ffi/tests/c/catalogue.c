@@ -12,6 +12,7 @@ static void texts(const char *const *list, size_t len) {
 
 int main(void) {
     const size_t len = vm_catalogue_len();
+    CHECK(len > 0);
     for (size_t i = 0; i < len; i++) {
         const vm_model_info *info = vm_catalogue_get(i);
         CHECK(info != NULL && info == vm_catalogue_get(i));

@@ -61,6 +61,11 @@ fn catalogue() {
     run("catalogue", &[]);
 }
 
+#[test]
+fn session() {
+    run("session", &[Path::new(env!("CARGO_TARGET_TMPDIR")).join("session-cache").as_os_str()]);
+}
+
 #[cfg(feature = "model-tests")]
 #[test]
 fn voice_loop() {
