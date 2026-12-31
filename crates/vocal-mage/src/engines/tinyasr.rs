@@ -384,7 +384,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the voice detector of vad.rs; remove this line once it is merged"]
     fn speech_start_comes_once_and_before_the_words() {
         let engine = load(&model_dir(EN)).unwrap();
         let mut pcm = vec![0.0; 16_000];

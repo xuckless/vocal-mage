@@ -432,7 +432,6 @@ fn the_cache_folder_follows_the_system() {
 }
 
 #[test]
-#[ignore = "fails until Session is built: remove this attribute when the session lane is merged"]
 fn a_session_runs_a_download() {
     let data = payload();
     let server = serve(data.clone(), Serve::Ranges);
