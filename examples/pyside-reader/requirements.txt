@@ -1,0 +1,3 @@
+PySide6>=6.8
+# vocal-mage is not on PyPI yet: build it from this repository.
+../../bindings/python
