@@ -1,0 +1,10 @@
+{
+  "name": "vocal-mage-darwin-arm64",
+  "version": "0.1.0",
+  "description": "vocal-mage binaries for macOS on Apple Silicon",
+  "license": "Apache-2.0",
+  "main": "addon.node",
+  "files": ["addon.node", "libvocal_mage.dylib"],
+  "os": ["darwin"],
+  "cpu": ["arm64"]
+}
