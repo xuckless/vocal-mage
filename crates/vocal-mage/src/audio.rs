@@ -33,7 +33,7 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    /// Fails on a rate of 0.
+    /// Fails on a rate of 0, or above 768 kHz.
     pub fn new(from: u32) -> Result<Self> {
         if from == 0 || from > MAX_FROM {
             let message = format!("sample rate {from} Hz is not between 1 and {MAX_FROM}");
