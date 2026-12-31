@@ -8,14 +8,16 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{mem, thread};
+use ureq::config::ConfigBuilder;
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::typestate::AgentScope;
 use vocal_mage::catalogue::File;
 use vocal_mage::task::{Input, InputKind, Step, Task};
 use vocal_mage::{Error, ErrorCode, Event, Result};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
 /// For each network wait, so a dead connection cannot hold up a cancel for longer.
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct FetchTask {
@@ -158,12 +160,17 @@ impl Download {
 
 impl FetchTask {
     pub(crate) fn new(dir: PathBuf, files: Vec<File>) -> Result<Self> {
+        // ureq takes the proxy from the environment unless told otherwise.
+        Self::with_config(dir, files, ureq::Agent::config_builder())
+    }
+
+    pub(crate) fn with_config(dir: PathBuf, files: Vec<File>, config: ConfigBuilder<AgentScope>) -> Result<Self> {
         if let Some(file) = files.iter().find(|f| !stays_inside(&f.path)) {
             return Err(Error::new(ErrorCode::Model, format!("catalogue path leaves the folder: {:?}", file.path)));
         }
         // The system's trust store, so a company proxy's certificate is accepted.
         let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
-        let agent = ureq::Agent::config_builder()
+        let agent = config
             .tls_config(tls)
             .timeout_resolve(Some(TIMEOUT))
             .timeout_connect(Some(TIMEOUT))

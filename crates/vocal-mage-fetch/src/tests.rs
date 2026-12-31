@@ -1,4 +1,4 @@
-use crate::download::{CHUNK, FetchTask};
+use crate::download::{CHUNK, FetchTask, TIMEOUT};
 use crate::{FetchOptions, cache_dir, fetch, model_dir};
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -6,8 +6,10 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::{fs, thread};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 use tempfile::TempDir;
 use vocal_mage::catalogue::File;
 use vocal_mage::task::{Input, Step, Task};
@@ -21,6 +23,10 @@ enum Serve {
     /// Closes the connection half way through the first answer, then behaves.
     DropsOnce,
     NotFound,
+    /// Goes silent half way through the answer, connection open, for longer than the client waits.
+    Stalls,
+    /// Answers only after a second, so that two clients are sure to overlap.
+    Late,
 }
 
 struct Server {
@@ -56,9 +62,19 @@ fn serve(body: Vec<u8>, how: Serve) -> Server {
                 (_, None) => ("200 OK", &body[..]),
             };
             let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
-            let sent = if how == Serve::DropsOnce && first { rest.len() / 2 } else { rest.len() };
+            let sent = match how {
+                Serve::DropsOnce if first => rest.len() / 2,
+                Serve::Stalls => rest.len() / 2,
+                _ => rest.len(),
+            };
+            if how == Serve::Late {
+                thread::sleep(Duration::from_secs(1));
+            }
             // A client that cancels hangs up mid-answer.
             let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&rest[..sent]));
+            if how == Serve::Stalls {
+                thread::sleep(3 * TIMEOUT);
+            }
         }
     });
     Server { url, ranges }
@@ -102,8 +118,21 @@ fn drive(task: &mut FetchTask) -> Result<Vec<(u64, u64)>> {
     }
 }
 
+/// A task that reaches the local server directly, whatever proxy the environment names.
 fn task(dir: &Path, files: &[File]) -> FetchTask {
-    FetchTask::new(dir.to_path_buf(), files.to_vec()).unwrap()
+    let direct = ureq::Agent::config_builder().proxy(None);
+    FetchTask::with_config(dir.to_path_buf(), files.to_vec(), direct).unwrap()
+}
+
+/// Run [`child_process`] in a process of its own, with `proxy` as the only proxy in its environment.
+fn child(url: &str, dir: &Path, proxy: Option<&str>) -> Child {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--exact", "tests::child_process"]).stdout(Stdio::null());
+    for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] {
+        command.env_remove(name).env_remove(name.to_ascii_lowercase());
+    }
+    command.envs(proxy.map(|proxy| ("ALL_PROXY", proxy)));
+    command.env("VOCAL_MAGE_TEST_URL", url).env("VOCAL_MAGE_TEST_DIR", dir).spawn().unwrap()
 }
 
 /// Every file below `dir`, as sorted relative paths.
@@ -171,6 +200,7 @@ fn downloads_verify_resume_and_fail_cleanly() {
         Row { bad_hash: true, gzip: true, expect: Err(ErrorCode::Model), ..base("gzip checksum mismatch") },
         Row { serve: Serve::NotFound, expect: Err(ErrorCode::Network), ..base("404") },
         Row { serve: Serve::DropsOnce, expect: Err(ErrorCode::Network), ..base("server drops") },
+        Row { serve: Serve::Stalls, expect: Err(ErrorCode::Network), ..base("server goes silent") },
     ];
     for case in rows {
         let name = case.name;
@@ -188,7 +218,9 @@ fn downloads_verify_resume_and_fail_cleanly() {
             fs::create_dir_all(dir.path().join("voices")).unwrap();
             fs::write(dir.path().join(format!("voices/a.bin.{}.part", &file.sha256[..8])), bytes).unwrap();
         }
+        let started = Instant::now();
         let got = drive(&mut task(dir.path(), &[file.clone()]));
+        assert!(started.elapsed() < 2 * TIMEOUT, "{name}: {:?}", started.elapsed());
         assert_eq!(*server.ranges.lock().unwrap(), case.ranges, "{name}");
         match case.expect {
             Ok(files) => {
@@ -206,7 +238,7 @@ fn downloads_verify_resume_and_fail_cleanly() {
                 let kept = listing(dir.path())
                     .iter()
                     .any(|f| f.ends_with(".part") && fs::metadata(dir.path().join(f)).unwrap().len() > 0);
-                assert_eq!(kept, case.serve == Serve::DropsOnce, "{name}");
+                assert_eq!(kept, matches!(case.serve, Serve::DropsOnce | Serve::Stalls), "{name}");
             }
         }
     }
@@ -309,6 +341,41 @@ fn a_second_task_waits_for_the_first() {
     assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data);
 }
 
+/// The other process of the tests below: fetches what [`child`] names, as an app would. Otherwise does nothing.
+#[test]
+fn child_process() {
+    let (Ok(url), Some(dir)) = (env::var("VOCAL_MAGE_TEST_URL"), env::var_os("VOCAL_MAGE_TEST_DIR")) else {
+        return;
+    };
+    let files = vec![row("a.bin", &url, &payload(), false)];
+    drive(&mut FetchTask::new(dir.into(), files).unwrap()).unwrap();
+}
+
+#[test]
+fn two_processes_fetch_one_model_once() {
+    let data = payload();
+    let server = serve(data.clone(), Serve::Late);
+    let dir = TempDir::new().unwrap();
+    for mut process in [child(&server.url, dir.path(), None), child(&server.url, dir.path(), None)] {
+        assert!(process.wait().unwrap().success());
+    }
+    assert_eq!(server.ranges.lock().unwrap().len(), 1);
+    assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data);
+    assert_eq!(listing(dir.path()), [".lock", "a.bin", "a.bin.ok"]);
+}
+
+#[test]
+fn a_proxy_from_the_environment_is_used() {
+    let data = payload();
+    let proxy = serve(data.clone(), Serve::Ranges);
+    let dir = TempDir::new().unwrap();
+    // The name never resolves, so only the proxy can answer for it.
+    let mut process = child("http://models.invalid/file", dir.path(), Some(&proxy.url));
+    assert!(process.wait().unwrap().success());
+    assert_eq!(proxy.ranges.lock().unwrap().len(), 1);
+    assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data);
+}
+
 #[test]
 fn a_download_takes_no_input() {
     let dir = TempDir::new().unwrap();
@@ -365,7 +432,7 @@ fn the_cache_folder_follows_the_system() {
 }
 
 #[test]
-#[ignore = "needs the session lane: Session is a stub until then"]
+#[ignore = "fails until Session is built: remove this attribute when the session lane is merged"]
 fn a_session_runs_a_download() {
     let data = payload();
     let server = serve(data.clone(), Serve::Ranges);
@@ -384,7 +451,7 @@ fn network_fetches_the_language_detector() {
     let temp = TempDir::new().unwrap();
     let dir = std::env::var_os("VOCAL_MAGE_KEEP").map_or_else(|| temp.path().to_path_buf(), PathBuf::from);
     let info = vocal_mage::catalogue::find("tinylid").unwrap();
-    let reports = drive(&mut task(&dir, &info.files)).unwrap();
+    let reports = drive(&mut FetchTask::new(dir.clone(), info.files.clone()).unwrap()).unwrap();
     let total = info.files.iter().map(|f| f.size).sum();
     assert_eq!(reports.last(), Some(&(total, total)));
     assert!(fs::read(dir.join("tinylid.bin")).unwrap().starts_with(b"TLID"));
