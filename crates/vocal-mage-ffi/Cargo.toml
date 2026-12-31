@@ -1,0 +1,17 @@
+[package]
+name = "vocal-mage-ffi"
+description = "C ABI for vocal-mage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "vocal_mage"
+crate-type = ["cdylib", "staticlib"]
+# Shares its file name with the core crate's docs.
+doc = false
+
+[dependencies]
+vocal-mage.workspace = true
+vocal-mage-fetch.workspace = true

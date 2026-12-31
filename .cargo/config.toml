@@ -1,0 +1,6 @@
+# ptts picks its int8 kernels at compile time, so AVX2 is the x86-64 floor (ROADMAP section 6).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\"", "-C", "target-feature=+simd128"]

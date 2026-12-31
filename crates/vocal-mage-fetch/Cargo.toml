@@ -1,0 +1,10 @@
+[package]
+name = "vocal-mage-fetch"
+description = "Opt-in model downloads for vocal-mage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vocal-mage = { workspace = true, default-features = false }

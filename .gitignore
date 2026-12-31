@@ -1,0 +1,11 @@
+/AGENTS.md
+/target/
+/models
+node_modules/
+__pycache__/
+*.egg-info/
+.venv/
+dist/
+build/
+*.node
+/.lanes/
