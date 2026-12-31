@@ -1,0 +1,6 @@
+build/
+node_modules/
+npm/*/*.node
+npm/*/*.so
+npm/*/*.dylib
+npm/*/*.dll

@@ -1,0 +1,10 @@
+{
+  "name": "vocal-mage-win32-x64",
+  "version": "0.1.0",
+  "description": "vocal-mage binaries for Windows x86_64",
+  "license": "Apache-2.0",
+  "main": "addon.node",
+  "files": ["addon.node", "vocal_mage.dll"],
+  "os": ["win32"],
+  "cpu": ["x64"]
+}

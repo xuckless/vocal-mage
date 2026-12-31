@@ -1,0 +1,11 @@
+{
+  "name": "vocal-mage-linux-arm64",
+  "version": "0.1.0",
+  "description": "vocal-mage binaries for Linux arm64",
+  "license": "Apache-2.0",
+  "main": "addon.node",
+  "files": ["addon.node", "libvocal_mage.so"],
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "libc": ["glibc"]
+}
