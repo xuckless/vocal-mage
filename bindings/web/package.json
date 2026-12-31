@@ -1,0 +1,27 @@
+{
+  "name": "vocal-mage-web",
+  "version": "0.1.0",
+  "description": "On-device speech to text and text to speech in a web page, with no server",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/xuckless/vocal-mage",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "types": "./src/index.d.ts",
+  "files": [
+    "src",
+    "pkg"
+  ],
+  "scripts": {
+    "build": "wasm-pack build ../../crates/vocal-mage-web --target web --release --out-dir ../../bindings/web/pkg --out-name vocal_mage_web && cp ../../crates/vocal-mage/src/catalogue.json pkg/ && rm pkg/.gitignore pkg/package.json",
+    "demo": "node tests/server.js",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0"
+  }
+}

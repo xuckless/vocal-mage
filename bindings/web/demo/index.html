@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width" />
+<title>vocal-mage in the browser</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  textarea { width: 100%; }
+  #draft { opacity: 0.5; }
+</style>
+<h1>vocal-mage in the browser</h1>
+<p>Everything runs on this machine. Talk over the reply to interrupt it.</p>
+<button id="start">Start conversation</button>
+<p id="status"></p>
+<p><span id="final"></span> <span id="draft"></span></p>
+<textarea id="text" rows="3">Hello there. How are you?</textarea>
+<button id="say" disabled>Say it</button>
+<script type="module" src="demo.js"></script>
