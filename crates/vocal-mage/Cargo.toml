@@ -9,9 +9,16 @@ repository.workspace = true
 [features]
 default = ["tinyasr", "ptts", "whisper", "cleanup"]
 tinyasr = ["dep:tinyasr"]
-ptts = ["dep:ptts"]
+ptts = ["dep:ptts", "dep:xn", "dep:getrandom"]
 # Whisper has no voice detector of its own and borrows TinyASR's.
-whisper = ["tinyasr", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+whisper = [
+    "tinyasr",
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:candle-transformers",
+    "dep:tokenizers",
+    "dep:miniz_oxide",
+]
 cleanup = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
 # Tests that run real models from VOCAL_MAGE_MODELS, else the workspace's models folder.
 model-tests = []
@@ -21,10 +28,25 @@ serde.workspace = true
 serde_json.workspace = true
 tinyasr = { path = "../../third_party/tinyasr", optional = true }
 ptts = { version = "=0.10.2", optional = true, features = ["hf"] }
+# The tensor crate under ptts, whose types its streaming primitives take.
+xn = { version = "0.2.16", optional = true }
 candle-core = { version = "0.11.1", optional = true }
 candle-nn = { version = "0.11.1", optional = true }
 candle-transformers = { version = "0.11.1", optional = true }
 tokenizers = { version = "0.23.1", optional = true, default-features = false, features = ["fancy-regex"] }
+miniz_oxide = { version = "0.8", optional = true }
+
+# ptts draws random numbers; in a browser they come from JavaScript.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", optional = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 hound = "3.5"
+
+[[example]]
+name = "transcribe"
+required-features = ["tinyasr"]
+
+[[example]]
+name = "speak"
+required-features = ["ptts"]
