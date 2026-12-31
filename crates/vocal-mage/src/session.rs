@@ -136,15 +136,16 @@ impl Shared {
 fn drive(shared: &Shared, mut task: Box<dyn Task>) -> Result<()> {
     // A new task has nothing to do until it is given a job.
     let mut step = Step::Idle;
+    // The state cannot tell this: it is `Finishing` as soon as the caller asks, with `Job::Finish` maybe still queued.
+    let mut told_to_finish = false;
     loop {
         match step {
             Step::Idle => {
-                let inner = shared.lock();
                 // After `finish` no input can come, so an idle task is waiting on something of its own.
-                let patience = if inner.state == State::Finishing { IDLE_RETRY } else { Duration::MAX };
+                let patience = if told_to_finish { IDLE_RETRY } else { Duration::MAX };
                 let (mut inner, _) = shared
                     .worker
-                    .wait_timeout_while(inner, patience, |i| i.jobs.is_empty() && i.state != State::Cancelling)
+                    .wait_timeout_while(shared.lock(), patience, |i| i.jobs.is_empty() && i.state != State::Cancelling)
                     .unwrap();
                 let job = inner.jobs.pop_front();
                 if let Some(Job::Input(input)) = &job {
@@ -153,7 +154,10 @@ fn drive(shared: &Shared, mut task: Box<dyn Task>) -> Result<()> {
                 drop(inner);
                 match job {
                     Some(Job::Input(input)) => task.push(input)?,
-                    Some(Job::Finish) => task.finish()?,
+                    Some(Job::Finish) => {
+                        told_to_finish = true;
+                        task.finish()?;
+                    }
                     None => {}
                 }
             }
@@ -171,7 +175,8 @@ fn drive(shared: &Shared, mut task: Box<dyn Task>) -> Result<()> {
                     shared.reader.notify_all();
                 }
             }
-            Step::Done => return Ok(()),
+            Step::Done if told_to_finish => return Ok(()),
+            Step::Done => return Err(Error::new(ErrorCode::Internal, "the engine ended before finish")),
         }
         if shared.lock().state == State::Cancelling {
             return Ok(());
@@ -187,19 +192,12 @@ fn work(shared: &Shared, task: Box<dyn Task>) {
         let message = format!("the engine panicked: {}", cause.unwrap_or("unknown cause"));
         Err(Error::new(ErrorCode::Internal, message))
     });
-    let mut inner = shared.lock();
-    let failure = match outcome {
-        // The table has no "done" for an open session: a task that ends before `finish` is broken.
-        Ok(()) => inner
-            .apply(Trigger::WorkerDone)
-            .err()
-            .map(|_| Error::new(ErrorCode::Internal, "the engine ended before finish")),
-        Err(error) => Some(error),
+    let trigger = match outcome {
+        Ok(()) => Trigger::WorkerDone,
+        Err(error) => Trigger::WorkerError(error),
     };
-    if let Some(error) = failure {
-        // Cannot be rejected: only this thread reaches a final state, and it has not yet.
-        let _ = inner.apply(Trigger::WorkerError(error));
-    }
+    // Never rejected: only this thread reaches a final state, and `drive` succeeds only after `finish` or a cancel.
+    let _ = shared.lock().apply(trigger);
     shared.reader.notify_all();
 }
 
@@ -452,13 +450,15 @@ mod tests {
         s.until_step();
         match want {
             State::Open => {}
-            State::Finishing => s.session.finish().unwrap(),
-            State::Cancelling => s.session.cancel().unwrap(),
-            State::Done => {
+            State::Finishing | State::Done => {
                 s.session.finish().unwrap();
                 s.orders.send(Ok(Step::Idle)).unwrap();
-                s.orders.send(Ok(Step::Done)).unwrap();
+                s.until_step();
+                if want == State::Done {
+                    s.orders.send(Ok(Step::Done)).unwrap();
+                }
             }
+            State::Cancelling => s.session.cancel().unwrap(),
             State::Cancelled => {
                 s.session.cancel().unwrap();
                 s.orders.send(Ok(Step::Working)).unwrap();
@@ -704,6 +704,30 @@ mod tests {
             drop(session);
             assert_eq!(Arc::strong_count(&alive), 1, "{name}");
             release.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn done_before_the_task_was_told_to_finish_is_an_error() {
+        type Queue = fn(&Session);
+        // (name, what the app queued while the task was in the step that answers `Done`)
+        let rows: [(&str, Queue); 3] = [
+            ("nothing queued", |_| {}),
+            ("finish queued", |s| s.finish().unwrap()),
+            ("input and finish queued", |s| {
+                s.push_text("unread").unwrap();
+                s.finish().unwrap();
+            }),
+        ];
+        for (name, queue) in rows {
+            let s = reach(State::Open);
+            queue(&s.session);
+            s.orders.send(Ok(Step::Done)).unwrap();
+            let events = drain(&s.session);
+            assert!(
+                matches!(&events[..], [Event::Error(e)] if e.code == ErrorCode::Internal && e.message.contains("before finish")),
+                "{name}: {events:?}"
+            );
         }
     }
 
