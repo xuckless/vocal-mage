@@ -4,12 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vocal-mage"
-version = "1.1.0"
+version = "1.1.1"
 description = "On-device speech to text and text to speech"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["cffi>=1.15"]
+keywords = ["speech-to-text", "text-to-speech", "asr", "tts", "whisper", "offline"]
+classifiers = [
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/xuckless/vocal-mage"
+Issues = "https://github.com/xuckless/vocal-mage/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

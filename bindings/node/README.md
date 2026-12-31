@@ -118,4 +118,4 @@ models to run the tests that need them. Both are read by the build and the tests
 
 ## Publishing
 
-Build on each platform, publish its folder under `npm/`, then publish this package.
+The release workflow builds and packs every platform; the Publish workflow puts those files on npm.

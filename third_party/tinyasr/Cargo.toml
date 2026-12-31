@@ -1,14 +1,16 @@
 [package]
-name = "tinyasr"
-version = "0.1.0"
+name = "vocal-mage-tinyasr"
+version = "1.1.1"
 edition = "2024"
 license = "Apache-2.0"
-publish = false
-description = "tinyasr is a lightweight speech recognition library and collection of quantized INT4 models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly)."
+readme = "VENDORED.md"
+description = "TinyASR as vocal-mage uses it: a pinned copy with small changes. For anything else use the tinyasr crate"
 keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "audio"]
-repository = "https://github.com/dkaraush/tinyasr"
+repository = "https://github.com/xuckless/vocal-mage"
+homepage = "https://github.com/dkaraush/tinyasr"
 
 [lib]
+name = "tinyasr"
 crate-type = ["rlib", "staticlib"]
 
 [features]

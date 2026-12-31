@@ -6,6 +6,8 @@
 
 ## Local changes
 
+- `Cargo.toml`: the package is named `vocal-mage-tinyasr`, so that vocal-mage can be on crates.io; the library is still `tinyasr`.
+
 - Only `src/`, `Cargo.toml` and `LICENSE` are kept.
 - `Cargo.toml`: `[profile]` and `readme` removed, `publish = false` added.
 - `src/model.rs`: `Stream` no longer borrows the model; `accept`, `finish` and `window` take it, so a session can own its models.

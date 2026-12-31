@@ -83,8 +83,9 @@ pytest bindings/python                 # VOCAL_MAGE_MODELS=<folder> adds the mod
 To build a wheel, name the library to bundle:
 
 ```
+python scripts/notices.py > NOTICES.txt   # the licenses of the crates inside
 VOCAL_MAGE_LIB=$PWD/target/release/libvocal_mage.so pip wheel --no-deps -w dist ./bindings/python
 ```
 
-Build wheels only: an sdist cannot carry the library. On Linux, run `auditwheel repair` on the wheel to get the
-`manylinux` tag PyPI requires.
+Build wheels only: an sdist cannot carry the library. On Linux, the release workflow runs
+`auditwheel repair` to get the `manylinux` tag PyPI requires.

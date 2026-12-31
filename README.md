@@ -12,9 +12,21 @@ Sessions do the same piece by piece, for live use. Models are downloaded by a se
 
 Nothing is implicit and nothing is silent. See [the promise](#the-promise).
 
-Nothing is on a package registry yet. To build from source, start with `cargo build --release -p vocal-mage-ffi`, then
-follow the README of your wrapper: [Node and Bun](bindings/node/README.md), [Python](bindings/python/README.md),
-[Go](bindings/go/README.md), [browser](bindings/web/README.md).
+## Install
+
+| For | Command |
+|---|---|
+| [Node and Bun](bindings/node/README.md) | `npm install vocal-mage` |
+| [Python](bindings/python/README.md) | `pip install vocal-mage` |
+| [Browser](bindings/web/README.md) | `npm install vocal-mage-web` |
+| Rust | `cargo add vocal-mage vocal-mage-fetch` |
+| [Go](bindings/go/README.md) | `go get github.com/xuckless/vocal-mage/bindings/go`, and the C library to link |
+| C | An archive from the [release page](https://github.com/xuckless/vocal-mage/releases) |
+
+A version that a registry does not have yet is on the release page, as the same files.
+
+Rust on x86-64: build your app with `-C target-cpu=x86-64-v3`. The speaking models choose their fast code when they are
+compiled, and without that flag they get the slow code. The other packages are built with it.
 
 ## One call
 

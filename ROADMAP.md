@@ -2,7 +2,7 @@
 
 **One library that gives any GUI app a voice.** Add one package, pick a model, and the app can listen and speak. It runs on the user's own machine, on an ordinary laptop CPU.
 
-Status: in development, version 1.1.0 in the source. Nothing is on a package registry yet. Upstream facts checked 2026-12-30.
+Status: version 1.1.1, frozen. Published by hand from a GitHub release, with the Publish workflow. Upstream facts checked 2026-12-30.
 
 ## 1. What we are building
 
@@ -350,7 +350,7 @@ A checked item is in the code. It does not mean section 6 has been measured or a
 *Done when each passes the suite, and only Go needs a C compiler to install.*
 
 **M5. Release 1.0**
-- [ ] Example GUI apps: Electron voice assistant, Tauri dictation, PySide read-aloud (written, but not yet moved to the explicit API)
+- [ ] Example GUI apps: Electron voice assistant, Tauri dictation, PySide read-aloud (written; not yet run)
 - [x] Docs: quickstart per package, choosing a model, echo cancellation, credits
 - [ ] Section 6 met on real laptops
 - [ ] Publish. `vocal-mage` was free on crates.io, npm and PyPI on 2026-12-30

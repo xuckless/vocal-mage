@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["speech-to-text", "text-to-speech", "models", "download"]
 
 [dependencies]
 vocal-mage = { workspace = true, default-features = false }

@@ -45,6 +45,28 @@ jobs:
           tool: just@1.59.0,nextest@0.9.154
       - run: just test
 
+  # Real models: what is spoken must be heard.
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: just@1.59.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: e2e-models-${{ hashFiles('crates/vocal-mage/src/catalogue.json') }}
+          enableCrossOsArchive: true
+      - run: just e2e
+
   web:
     runs-on: ubuntu-24.04
     defaults:
@@ -131,6 +153,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo build --release -p vocal-mage-ffi
+      - run: python scripts/notices.py > NOTICES.txt
       - run: python -m pip install ./bindings/python pytest
         env:
           VOCAL_MAGE_LIB: ${{ github.workspace }}/target/release/${{ runner.os == 'Windows' && 'vocal_mage.dll' || 'libvocal_mage.so' }}

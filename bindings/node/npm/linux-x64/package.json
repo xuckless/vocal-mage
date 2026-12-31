@@ -1,11 +1,27 @@
 {
   "name": "vocal-mage-linux-x64",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "vocal-mage binaries for Linux x86_64",
   "license": "Apache-2.0",
   "main": "addon.node",
-  "files": ["addon.node", "libvocal_mage.so"],
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"]
+  "files": [
+    "addon.node",
+    "libvocal_mage.so",
+    "NOTICES.txt"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuckless/vocal-mage.git",
+    "directory": "bindings/node/npm/linux-x64"
+  },
+  "homepage": "https://github.com/xuckless/vocal-mage#readme"
 }

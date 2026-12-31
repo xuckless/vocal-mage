@@ -1,0 +1,86 @@
+name: Publish
+
+# Puts a finished GitHub release on npm, PyPI and crates.io. Started by hand, never by a push. What a registry already
+# has is left alone, so a run that failed half way can be started again.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release, such as v1.1.1
+        required: true
+      registry:
+        description: Where to
+        required: true
+        type: choice
+        options: [npm, pypi, crates]
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  npm:
+    if: inputs.registry == 'npm'
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # provenance
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.4
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@11.21.3
+      - run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tgz'
+      - name: Publish, the platform packages first
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="${TAG#v}"
+          for name in vocal-mage-{linux-x64,linux-arm64,darwin-arm64,win32-x64} vocal-mage vocal-mage-web; do
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "::notice::$name $version is already on npm"
+            else
+              npm publish "./$name-$version.tgz" --access public --provenance
+            fi
+          done
+
+  pypi:
+    if: inputs.registry == 'pypi'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write # PyPI trusts this workflow, so there is no token
+    steps:
+      - run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.whl' --dir dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  crates:
+    if: inputs.registry == 'crates'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+      - uses: ./.github/actions/rust
+      - name: Publish, each crate after what it needs
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          version="${TAG#v}"
+          for crate in vocal-mage-tinyasr:third_party/tinyasr vocal-mage:crates/vocal-mage vocal-mage-fetch:crates/vocal-mage-fetch; do
+            if cargo info --registry crates-io "${crate%%:*}@$version" >/dev/null 2>&1; then
+              echo "::notice::${crate%%:*} $version is already on crates.io"
+            else
+              cargo publish --manifest-path "${crate#*:}/Cargo.toml"
+            fi
+          done

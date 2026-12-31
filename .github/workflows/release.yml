@@ -35,14 +35,20 @@ jobs:
         with:
           node-version: 22.23.4
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - run: cargo build --locked --release -p vocal-mage-ffi
+      - name: License texts of the crates inside
+        shell: bash
+        run: python scripts/notices.py > NOTICES.txt
       - name: Library archive
         shell: bash
         env:
           NAME: vocal-mage-${{ github.ref_name }}-${{ matrix.target }}
         run: |
           mkdir -p "dist/$NAME/include" "dist/$NAME/lib"
-          cp LICENSE THIRD_PARTY.md "dist/$NAME/"
+          cp LICENSE THIRD_PARTY.md NOTICES.txt "dist/$NAME/"
           cp crates/vocal-mage-ffi/include/vocal_mage.h "dist/$NAME/include/"
           for library in target/release/*vocal_mage.{so,dylib,dll,a,lib} target/release/vocal_mage.dll.lib; do
             if [ -f "$library" ]; then cp "$library" "dist/$NAME/lib/"; fi
@@ -58,12 +64,9 @@ jobs:
           npm run build
           npm test
           platform="npm/$(node -p 'process.platform + "-" + process.arch')"
-          cp ../../LICENSE "$platform/"
+          cp ../../LICENSE ../../NOTICES.txt "$platform/"
           npm pack "./$platform" --pack-destination ../../dist
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - name: Python wheel
         shell: bash
         run: |
@@ -72,7 +75,14 @@ jobs:
           done
           # The library is for arm64 alone, though this Python is universal.
           if [ "$RUNNER_OS" = macOS ]; then export _PYTHON_HOST_PLATFORM=macosx-14.0-arm64; fi
-          python -m pip wheel ./bindings/python --no-deps --wheel-dir dist
+          python -m pip wheel ./bindings/python --no-deps --wheel-dir wheel
+          # PyPI takes Linux wheels only with a manylinux tag, which this earns by checking what the library links to.
+          if [ "$RUNNER_OS" = Linux ]; then
+            python -m pip install auditwheel==6.8.2 patchelf==0.19.3.0
+            python -m auditwheel repair --plat "manylinux_2_39_$(uname -m)" --wheel-dir dist wheel/*.whl
+          else
+            mv wheel/*.whl dist/
+          fi
           python -m pip install dist/*.whl pytest
           python -m pytest bindings/python
 
@@ -104,6 +114,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           npm ci
           npm run build
+          python3 ../../scripts/notices.py > NOTICES.txt
           cp ../../LICENSE .
           npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

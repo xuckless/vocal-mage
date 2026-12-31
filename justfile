@@ -19,6 +19,10 @@ lint:
 test-models:
     cargo nextest run --workspace --all-features
 
+# Fetch three small models into ./models (about 110 MB, once), speak a text and hear it back.
+e2e:
+    cargo test --release -p vocal-mage-ffi --test e2e -- --ignored --nocapture
+
 # The C programs, under the address and undefined behaviour sanitizers. Needs clang; Linux and macOS.
 c-test:
     cargo test -p vocal-mage-ffi --test c

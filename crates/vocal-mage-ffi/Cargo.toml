@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# Ships as the release archives.
+publish = false
 
 [lib]
 name = "vocal_mage"

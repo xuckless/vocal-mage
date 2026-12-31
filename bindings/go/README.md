@@ -33,7 +33,7 @@ With pkg-config instead, provide a `vocal_mage.pc` on `PKG_CONFIG_PATH` and buil
 libdir=/path/to/vocal-mage/target/release
 Name: vocal_mage
 Description: vocal-mage C library
-Version: 1.1.0
+Version: 1.1.1
 Libs: -L${libdir} -lvocal_mage
 ```
 

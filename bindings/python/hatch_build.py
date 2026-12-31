@@ -16,6 +16,9 @@ class CustomBuildHook(BuildHookInterface):
         if not library:
             raise RuntimeError("set VOCAL_MAGE_LIB to the built vocal_mage shared library")
         repo = Path(self.root).parents[1]
+        notices = repo / "NOTICES.txt"
+        if not notices.is_file():
+            raise RuntimeError("write NOTICES.txt first: python scripts/notices.py > NOTICES.txt")
         platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{platform}"
@@ -24,5 +27,6 @@ class CustomBuildHook(BuildHookInterface):
                 str(Path(library).resolve()): f"vocal_mage/{Path(library).name}",
                 str(repo / "crates/vocal-mage-ffi/include/vocal_mage.h"): "vocal_mage/vocal_mage.h",
                 str(repo / "LICENSE"): "vocal_mage/LICENSE",
+                str(notices): "vocal_mage/NOTICES.txt",
             }
         )

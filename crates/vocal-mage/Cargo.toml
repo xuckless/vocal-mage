@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["speech-to-text", "text-to-speech", "asr", "tts", "whisper"]
+categories = ["multimedia::audio", "accessibility"]
+exclude = ["tests/data"]
 
 [features]
 default = ["tinyasr", "ptts", "whisper"]
@@ -29,7 +33,7 @@ model-tests = []
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-tinyasr = { path = "../../third_party/tinyasr", optional = true }
+tinyasr = { package = "vocal-mage-tinyasr", path = "../../third_party/tinyasr", version = "=1.1.1", optional = true }
 ptts = { version = "=0.10.2", optional = true, features = ["hf"] }
 # The tensor crate under ptts, whose types its streaming primitives take.
 xn = { version = "=0.2.16", optional = true }

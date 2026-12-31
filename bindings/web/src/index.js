@@ -1,7 +1,7 @@
 // The page side: argument checks, session state and the event queue. Engines and downloads live in worker.js.
 import rows from '../pkg/catalogue.json' with { type: 'json' };
 
-export const version = '1.1.0';
+export const version = '1.1.1';
 
 export class VocalMageError extends Error {
   constructor(code, message) {

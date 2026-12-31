@@ -1863,10 +1863,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinyasr"
-version = "0.1.0"
-
-[[package]]
 name = "tokenizers"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2024,7 +2020,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vocal-mage"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -2037,14 +2033,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tinyasr",
  "tokenizers",
+ "vocal-mage-tinyasr",
  "xn",
 ]
 
 [[package]]
 name = "vocal-mage-fetch"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "flate2",
  "sha2",
@@ -2055,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-mage-ffi"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde_json",
  "vocal-mage",
@@ -2063,8 +2059,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "vocal-mage-tinyasr"
+version = "1.1.1"
+
+[[package]]
 name = "vocal-mage-web"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
