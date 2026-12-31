@@ -9,6 +9,7 @@
 //! session: to change it, start another one.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -44,13 +45,30 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
+/// The models a session reads: borrowed from the host, or shared so that the session can own them.
+#[derive(Clone)]
+enum Held<'m> {
+    Borrowed(&'m Models),
+    Shared(Arc<Models>),
+}
+
+impl core::ops::Deref for Held<'_> {
+    type Target = Models;
+    fn deref(&self) -> &Models {
+        match self {
+            Held::Borrowed(m) => m,
+            Held::Shared(m) => m,
+        }
+    }
+}
+
 pub struct Session<'m> {
-    m: &'m Models,
+    m: Held<'m>,
     opt: Options,
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     t_start: std::time::Instant,
     lang: usize, // its place among the model's languages
-    stream: crate::model::Stream<'m>,
+    stream: crate::model::Stream,
     stoks: Vec<Token>,
     pending: Vec<f32>, // input not making a whole frame yet
     aud: Vec<f32>,     // kept audio, whole frames
@@ -95,14 +113,23 @@ impl<'m> Session<'m> {
     /// of ("uz": its first, "uz-Latn"). No language (""), a list, or a language the model does not have is an
     /// error: to choose among several, run [`crate::lid::Model::detect`] first and pass its answer.
     pub fn new(m: &'m Models, lang: &str, opt: Options) -> Result<Session<'m>, String> {
+        Session::held(Held::Borrowed(m), lang, opt)
+    }
+
+    /// Like [`Session::new`], sharing ownership of the models, so the session borrows nothing from its creator.
+    pub fn shared(m: Arc<Models>, lang: &str, opt: Options) -> Result<Session<'static>, String> {
+        Session::held(Held::Shared(m), lang, opt)
+    }
+
+    fn held(m: Held<'m>, lang: &str, opt: Options) -> Result<Session<'m>, String> {
         let lang = m.one_lang(lang)?;
         Ok(Session {
+            stream: m.asr.stream(lang),
             m,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             t_start: std::time::Instant::now(),
             opt,
             lang,
-            stream: m.asr.stream(lang),
             stoks: Vec::new(),
             pending: Vec::new(),
             aud: Vec::new(),
@@ -128,7 +155,7 @@ impl<'m> Session<'m> {
             ended: true,
             ntok: 0,
             dec_len: 0,
-            last_shown: String::new(),
+            last_shown: String::from("\0 "), // the empty display: nothing to report until a word shows
             finished: false,
             ev: Vec::new(),
             unfinished: false,
@@ -169,7 +196,7 @@ impl<'m> Session<'m> {
 
     /// Feed 16 kHz audio (any length); returns what changed.
     pub fn push(&mut self, x: &[f32]) -> Vec<Event> {
-        let m = self.m;
+        let m = self.m.clone();
         m.with_threads(|| self.push_here(x))
     }
 
@@ -189,7 +216,7 @@ impl<'m> Session<'m> {
     /// End of audio: everything is frozen (the last `Commit`), then nothing more happens.
     #[cold]
     pub fn finish(&mut self) -> Vec<Event> {
-        let m = self.m;
+        let m = self.m.clone();
         m.with_threads(|| self.finish_here())
     }
 
@@ -203,7 +230,7 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            self.stream.finish(&self.m.asr);
         }
         self.redecode(true);
         self.close_last();
@@ -523,7 +550,7 @@ impl<'m> Session<'m> {
         self.pos += FR;
         if !self.skip_stream {
             let t0 = self.now();
-            let new = self.stream.accept(fr);
+            let new = self.stream.accept(&self.m.asr, fr);
             self.stoks.extend(new);
             if let (Some(a), Some(b)) = (t0, self.now()) {
                 self.stream_secs += b - a;
@@ -594,6 +621,7 @@ impl<'m> Session<'m> {
                     self.end_sentence();
                 }
             } else if q == if head { 75 } else { 40 } {
+                self.ev.push(Event::Silence { at: self.pos as f32 / SR as f32 });
                 self.end_sentence();
             }
             self.quiet = q - 1;

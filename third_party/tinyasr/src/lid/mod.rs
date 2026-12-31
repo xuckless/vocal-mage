@@ -1027,7 +1027,7 @@ fn renamed(code: &str) -> &str {
 
 /// `allowed` names model language `lang`: the same code, its base ("ku" allows "ku-Sorani"), or a variant of it
 /// ("uz-Cyrl" allows "uz"); case-insensitively.
-fn allows(allowed: &str, lang: &str) -> bool {
+pub fn allows(allowed: &str, lang: &str) -> bool {
     allowed.eq_ignore_ascii_case(lang)
         || base(allowed).eq_ignore_ascii_case(lang)
         || (base(allowed).len() == allowed.len() && allowed.eq_ignore_ascii_case(base(lang)))
