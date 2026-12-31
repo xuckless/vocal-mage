@@ -5,9 +5,9 @@ const MAX_CHARS: usize = 300;
 
 const MARKS: [char; 4] = ['.', '!', '?', '…'];
 /// Quotes, brackets and Markdown emphasis that stay with the sentence they follow.
-const CLOSERS: &str = "\"'”’“»)]}*_";
+const CLOSERS: &str = "\"'”’“«»)]}*_";
 /// What a sentence may open with, ahead of its first letter.
-const OPENERS: &[char] = &['"', '\'', '“', '‘', '„', '«', '(', '[', '¿', '¡'];
+const OPENERS: &[char] = &['"', '\'', '“', '‘', '„', '«', '»', '(', '[', '¿', '¡'];
 
 /// Words whose full stop does not end a sentence, per language. Only words that come before a name or a number: ones
 /// that often close a sentence ("etc.") rely on the next word being lower case instead. Initials need no entry.
@@ -20,6 +20,12 @@ const ABBREVIATIONS: &[(&str, &str)] = &[
     ("nl", "dhr mevr dr prof bijv bv nl o.a d.w.z m.a.w"),
     ("pt", "sr sra dr dra prof p.ex av pág"),
 ];
+
+/// A German number with a full stop is an ordinal after one of these words ("der 2. Stock") or before a month
+/// ("ab 1. Mai"), and otherwise ends its sentence.
+const ORDINAL_CUES: &str =
+    "am im der die das den dem des vom zum zur beim jeden jedem jeder jedes ein eine einem einen einer";
+const MONTHS: &str = "Januar Februar März April Mai Juni Juli August September Oktober November Dezember";
 
 pub(super) struct Splitter {
     buffer: String,
@@ -70,35 +76,46 @@ impl Splitter {
             let after = &text[at + mark.len_utf8()..];
             let mut rest = after.trim_start_matches(|c| MARKS.contains(&c) || CLOSERS.contains(c));
             let mut closed = after[..after.len() - rest.len()].contains(|c| CLOSERS.contains(c));
-            // French puts a space before the closing guillemet.
-            if let Some(tail) = rest.trim_start().strip_prefix(['»', '”']) {
+            // French puts a space before the closing guillemet; an opening one (German »so«) is glued to its word.
+            if let Some(tail) = rest.trim_start().strip_prefix(['»', '”'])
+                && !tail.starts_with(char::is_alphanumeric)
+            {
                 (rest, closed) = (tail, true);
             }
             // No space yet, or none at all: "3.14", "www.example.org".
             if !rest.starts_with(char::is_whitespace) {
                 return None;
             }
-            let next = rest.trim_start().trim_start_matches(OPENERS).chars().next()?;
+            let next = rest.trim_start().trim_start_matches(OPENERS);
             // A lower-case word carries the sentence on: "approx. five", "“Stop!” he said".
-            let goes_on = next.is_lowercase() && (closed || mark == '.' || mark == '…');
-            let abbreviated = mark == '.' && self.abbreviated(&text[..at]);
+            let goes_on = next.chars().next()?.is_lowercase() && (closed || mark == '.' || mark == '…');
+            let abbreviated = mark == '.' && self.abbreviated(&text[..at], next);
             (!goes_on && !abbreviated).then_some(text.len() - rest.len())
         })
     }
 
-    /// Whether the full stop after `before` belongs to its last word.
-    fn abbreviated(&self, before: &str) -> bool {
+    /// Whether the full stop between `before` and `next` belongs to the last word of `before`.
+    fn abbreviated(&self, before: &str, next: &str) -> bool {
         let sentence = before.trim_start();
-        let word = sentence.rsplit(|c: char| c.is_whitespace() || OPENERS.contains(&c)).next().unwrap_or_default();
+        let between = |c: char| c.is_whitespace() || OPENERS.contains(&c);
+        let word = sentence.rsplit(between).next().unwrap_or_default();
         let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         // An initial or the end of an acronym: "J.", "U.S.", "z.B.". The English pronoun "I" is neither.
         let mut last = word.rsplit('.').next().unwrap_or_default().chars();
         let initial = last.next().is_some_and(char::is_uppercase) && last.next().is_none() && word != "I";
         let lower = word.to_lowercase();
+        let ordinal = || {
+            let previous = sentence[..sentence.len() - word.len()].rsplit(between).find(|w| !w.is_empty());
+            let name = next.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+            // While text is still arriving, the next word may be the start of a month.
+            let whole = name.len() < next.len();
+            previous.is_some_and(|w| ORDINAL_CUES.split_whitespace().any(|cue| cue == w.to_lowercase()))
+                || MONTHS.split_whitespace().any(|month| month == name || !whole && month.starts_with(name))
+        };
         // A number alone is a list marker: "1. Apples".
         digits(sentence)
             || initial
-            || (self.ordinals && word.len() <= 2 && digits(word))
+            || (self.ordinals && word.len() <= 2 && digits(word) && ordinal())
             || self.abbreviations.split_whitespace().any(|known| known == lower)
     }
 }
@@ -156,6 +173,10 @@ mod tests {
         ("french", "fr", "M. Dupont habite av. Foch. Il a dit « Oui. » Puis il est parti.", &["M. Dupont habite av. Foch.", "Il a dit « Oui. »", "Puis il est parti."]),
         ("french question", "fr", "Ça va ? Très bien, merci !", &["Ça va ?", "Très bien, merci !"]),
         ("german", "de", "Am 3. Mai kommt Dr. Müller, z. B. um 5 Uhr. Er sagt: „Gut.“ Dann geht er.", &["Am 3. Mai kommt Dr. Müller, z. B. um 5 Uhr.", "Er sagt: „Gut.“", "Dann geht er."]),
+        ("german guillemets", "de", "Er ging. »Komm«, sagte sie. »Nein.« Dann ging er.", &["Er ging.", "»Komm«, sagte sie.", "»Nein.«", "Dann ging er."]),
+        ("german number ends", "de", "Ich bin 25. Er ist 30. Wir gehen.", &["Ich bin 25.", "Er ist 30.", "Wir gehen."]),
+        ("german ordinals", "de", "Ab 1. März gilt das. Er wohnt im 2. Stock. Gut.", &["Ab 1. März gilt das.", "Er wohnt im 2. Stock.", "Gut."]),
+        ("french opening guillemet", "fr", "Il part. « Non », dit-il. Fin.", &["Il part.", "« Non », dit-il.", "Fin."]),
         ("german compact", "de", "Das gilt z.B. Montags bzw. Freitags. Ende.", &["Das gilt z.B. Montags bzw. Freitags.", "Ende."]),
         ("spanish", "es", "El Sr. García llegó. ¿Qué tal? ¡Muy bien!", &["El Sr. García llegó.", "¿Qué tal?", "¡Muy bien!"]),
         ("portuguese", "pt", "A Dra. Silva chegou. O Sr. Costa saiu.", &["A Dra. Silva chegou.", "O Sr. Costa saiu."]),
