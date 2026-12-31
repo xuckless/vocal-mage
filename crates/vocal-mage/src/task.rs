@@ -4,6 +4,7 @@
 //! push input, then call `step` until it answers [`Step::Idle`].
 
 use crate::{Error, ErrorCode, Event, Result, WarningCode};
+use std::panic::{self, AssertUnwindSafe};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
@@ -40,6 +41,15 @@ pub trait Task: Send {
     fn finish(&mut self) -> Result<()>;
     /// Do one short piece of work. Cancelling takes effect between steps.
     fn step(&mut self) -> Result<Step>;
+}
+
+/// Run engine code. One that panics, on a damaged model say, gives an error like any other failure.
+pub(crate) fn guard<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|payload| {
+        let cause = payload.downcast_ref::<&str>().copied().or(payload.downcast_ref::<String>().map(String::as_str));
+        let message = format!("the engine panicked: {}", cause.unwrap_or("unknown cause"));
+        Err(Error::new(ErrorCode::Internal, message))
+    })
 }
 
 /// Audio that is not a number has no meaning to any engine.

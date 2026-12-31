@@ -430,7 +430,7 @@ fn a_session_runs_a_download() {
     let data = payload();
     let server = serve(data.clone(), Serve::Ranges);
     let dir = TempDir::new().unwrap();
-    let session = Session::spawn(Box::new(task(dir.path(), &[row("a.bin", &server.url, &data, false)])));
+    let session = Session::spawn(Box::new(task(dir.path(), &[row("a.bin", &server.url, &data, false)]))).unwrap();
     let events: Vec<_> = session.events().collect();
     let total = data.len() as u64;
     assert_eq!(events[events.len() - 2..], [Event::Progress { done: total, total }, Event::Done]);

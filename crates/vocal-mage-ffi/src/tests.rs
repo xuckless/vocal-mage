@@ -220,7 +220,7 @@ impl Task for Echo {
 }
 
 fn echo(kind: InputKind) -> vm_session {
-    Session::spawn(Box::new(Echo { kind: Some(kind), ..Echo::default() })).into()
+    Session::spawn(Box::new(Echo { kind: Some(kind), ..Echo::default() })).unwrap().into()
 }
 
 fn next(session: &vm_session, timeout_ms: i32) -> (vm_status, Option<&vm_event>) {

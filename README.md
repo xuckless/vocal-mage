@@ -395,6 +395,23 @@ The honest exceptions:
 5. On Linux, a download trusts the system's certificates. The certificate loader lets `SSL_CERT_FILE` and
    `SSL_CERT_DIR` point it elsewhere.
 
+## Frozen
+
+1.1 is meant to be left alone.
+
+- **The interface does not change.** CI compares the C header with the latest release and fails on any incompatible
+  change.
+- **The build does not drift.** The compiler, every dependency, every tool and every model revision is pinned. Each
+  release carries a source archive with all Rust dependencies inside, which builds without a package registry.
+- **Damage is caught.** Downloads are checked against pinned checksums. Loading checks that every file is there, and
+  checks its checksum too, except for the few files stored unpacked (TinyASR, the voice detector, tinylid). An engine
+  that panics gives an error, not a crash.
+- **Platforms:** Linux x86_64 (AVX2) and arm64 with glibc 2.39 or later, macOS 14 or later on Apple Silicon, Windows
+  x86_64 (AVX2), and current Chromium and Firefox.
+
+What no library can freeze: the site that hosts the models. Keep a copy of the model folders you ship; loading needs
+nothing else. Security fixes in the TLS library reach you only through a new build, and only downloads use it.
+
 ## Models
 
 | Job | Models |

@@ -1,7 +1,6 @@
-use crate::task::{Input, InputKind, Step, Task};
+use crate::task::{Input, InputKind, Step, Task, guard};
 use crate::{Error, ErrorCode, Event, Result};
 use std::collections::VecDeque;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -187,12 +186,7 @@ fn drive(shared: &Shared, mut task: Box<dyn Task>) -> Result<()> {
 
 fn work(shared: &Shared, task: Box<dyn Task>) {
     // `drive` owns the task, so it is released, panic or not, before the final event is sent.
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| drive(shared, task))).unwrap_or_else(|payload| {
-        let cause = payload.downcast_ref::<&str>().copied().or(payload.downcast_ref::<String>().map(String::as_str));
-        let message = format!("the engine panicked: {}", cause.unwrap_or("unknown cause"));
-        Err(Error::new(ErrorCode::Internal, message))
-    });
-    let trigger = match outcome {
+    let trigger = match guard(|| drive(shared, task)) {
         Ok(()) => Trigger::WorkerDone,
         Err(error) => Trigger::WorkerError(error),
     };
@@ -212,18 +206,20 @@ pub struct Session {
 
 impl Session {
     /// Run `task` on its own thread.
-    pub fn spawn(task: Box<dyn Task>) -> Self {
+    pub fn spawn(task: Box<dyn Task>) -> Result<Self> {
         let input = task.input_kind();
         let shared = Arc::new(Shared::default());
         if input == InputKind::None {
             // Never rejected: a new session is open.
             let _ = shared.lock().apply(Trigger::Finish);
         }
-        let worker = thread::spawn({
-            let shared = shared.clone();
-            move || work(&shared, task)
-        });
-        Self { input, shared, worker: Some(worker) }
+        let worker = thread::Builder::new()
+            .spawn({
+                let shared = shared.clone();
+                move || work(&shared, task)
+            })
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("no thread for the session: {e}")))?;
+        Ok(Self { input, shared, worker: Some(worker) })
     }
 
     /// Copies `pcm` and returns at once.
@@ -348,7 +344,7 @@ mod tests {
     }
 
     fn fake(kind: InputKind, task: impl FnMut(Call) -> Result<Step> + Send + 'static) -> Session {
-        Session::spawn(Box::new(Fake(kind, task)))
+        Session::spawn(Box::new(Fake(kind, task))).unwrap()
     }
 
     /// Gives back every input as an event, then ends.

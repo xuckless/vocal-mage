@@ -1,8 +1,9 @@
 //! One module per engine. To add one: a module implementing [`Engine`], an [`EngineKind`], and a row in [`load`].
 
-use crate::catalogue::{EngineKind, ModelInfo};
+use crate::catalogue::{EngineKind, File, ModelInfo};
 use crate::task::Task;
 use crate::{CleanOptions, Error, ErrorCode, ListenOptions, Result, SpeakOptions};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +26,10 @@ pub(crate) enum Files {
     Memory(HashMap<String, Vec<u8>>),
 }
 
+fn refused(file: &File, why: &str) -> Error {
+    Error::new(ErrorCode::Model, format!("{}: {why}: fetch the model again", file.path))
+}
+
 #[allow(dead_code)] // Unused when every engine is compiled out.
 impl Files {
     fn read(&self, name: &str) -> Result<Vec<u8>> {
@@ -35,6 +40,39 @@ impl Files {
             }
             Files::Memory(files) => files.get(name).cloned().ok_or_else(|| missing("not given".into())),
         }
+    }
+
+    /// Every file the catalogue lists must be there and be the one listed. A parser given damaged bytes can take the
+    /// whole process down, so none is.
+    pub fn check(&self, info: &ModelInfo) -> Result<()> {
+        for file in &info.files {
+            let found = match self {
+                Files::Folder(dir) => std::fs::metadata(dir.join(&file.path)).map(|found| found.len()),
+                Files::Memory(files) => match files.get(&file.path) {
+                    Some(bytes) => Ok(bytes.len() as u64),
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                },
+            };
+            let wrong = match found {
+                Err(error) => error.to_string(),
+                // The catalogue knows only the packed size of these.
+                Ok(size) if size == file.size || file.gzip && size > 0 => continue,
+                Ok(size) => format!("{size} bytes, not {}", file.size),
+            };
+            return Err(refused(file, &wrong));
+        }
+        // In memory the caller has checked them, as the browser package does.
+        let Files::Folder(dir) = self else { return Ok(()) };
+        for file in info.files.iter().filter(|file| !file.gzip) {
+            let mut hasher = Sha256::new();
+            std::fs::File::open(dir.join(&file.path))
+                .and_then(|mut found| std::io::copy(&mut found, &mut hasher))
+                .map_err(|error| refused(file, &error.to_string()))?;
+            if format!("{:x}", hasher.finalize()) != file.sha256 {
+                return Err(refused(file, "its checksum is wrong"));
+            }
+        }
+        Ok(())
     }
 
     /// For engines that only load from disk.

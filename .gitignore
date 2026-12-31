@@ -9,4 +9,3 @@ dist/
 build/
 *.node
 /.lanes/
-/bindings/node/package-lock.json

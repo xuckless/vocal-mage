@@ -1,6 +1,6 @@
 use crate::catalogue::{self, ModelInfo};
 use crate::engines::{self, Engine, Files};
-use crate::task::{Checked, Input, Step, Task};
+use crate::task::{Checked, Input, Step, Task, check_audio, guard};
 use crate::{Error, ErrorCode, Event, Result, Session, Warning, Word};
 use std::collections::HashMap;
 use std::path::Path;
@@ -64,6 +64,9 @@ fn run(mut task: Box<dyn Task>, inputs: impl Iterator<Item = Input>, mut take: i
     }
 }
 
+/// More would be a mistake, and could exhaust the system.
+const MAX_THREADS: usize = 256;
+
 /// A loaded model. Cheap to clone; sessions keep it alive.
 #[derive(Clone)]
 pub struct Model {
@@ -85,12 +88,14 @@ impl Model {
     }
 
     fn open(id: &str, files: Files, threads: usize) -> Result<Self> {
-        if threads == 0 {
-            return Err(Error::new(ErrorCode::InvalidArgument, "threads must be 1 or more"));
+        if !(1..=MAX_THREADS).contains(&threads) {
+            let message = format!("threads is {threads}, not 1 to {MAX_THREADS}");
+            return Err(Error::new(ErrorCode::InvalidArgument, message));
         }
         let info = catalogue::find(id)
             .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, format!("unknown model {id:?}")))?;
-        Ok(Self { info, engine: engines::load(info, &files, threads)? })
+        files.check(info)?;
+        Ok(Self { info, engine: guard(|| engines::load(info, &files, threads))? })
     }
 
     pub fn info(&self) -> &'static ModelInfo {
@@ -102,11 +107,13 @@ impl Model {
         let mut transcript = Transcript { words: Vec::new(), warnings: Vec::new() };
         let task = self.listen_task(options)?;
         let seconds = pcm.chunks(options.sample_rate as usize).map(|second| Input::Audio(second.to_vec()));
-        run(task, seconds, |event| match event {
-            Event::Commit { words } => transcript.words.extend(words),
-            Event::Warning(warning) => transcript.warnings.push(warning),
-            // Only of use live.
-            _ => {}
+        guard(|| {
+            run(task, seconds, |event| match event {
+                Event::Commit { words } => transcript.words.extend(words),
+                Event::Warning(warning) => transcript.warnings.push(warning),
+                // Only of use live.
+                _ => {}
+            })
         })?;
         Ok(transcript)
     }
@@ -114,13 +121,16 @@ impl Model {
     /// Audio for a whole text. Blocks until done.
     pub fn synthesize(&self, text: &str, options: &SpeakOptions) -> Result<Speech> {
         let mut speech = Speech { samples: Vec::new(), sample_rate: 0, warnings: Vec::new() };
-        run(self.speak_task(options)?, std::iter::once(Input::Text(text.to_owned())), |event| match event {
-            Event::Audio { samples, sample_rate } => {
-                speech.samples.extend(samples);
-                speech.sample_rate = sample_rate;
-            }
-            Event::Warning(warning) => speech.warnings.push(warning),
-            _ => {}
+        let (task, input) = (self.speak_task(options)?, std::iter::once(Input::Text(text.to_owned())));
+        guard(|| {
+            run(task, input, |event| match event {
+                Event::Audio { samples, sample_rate } => {
+                    speech.samples.extend(samples);
+                    speech.sample_rate = sample_rate;
+                }
+                Event::Warning(warning) => speech.warnings.push(warning),
+                _ => {}
+            })
         })?;
         if speech.samples.is_empty() {
             return Err(Error::new(ErrorCode::InvalidArgument, "the text has nothing to say in it"));
@@ -129,7 +139,7 @@ impl Model {
     }
 
     pub fn listen(&self, options: &ListenOptions) -> Result<Session> {
-        Ok(Session::spawn(self.listen_task(options)?))
+        Session::spawn(self.listen_task(options)?)
     }
 
     /// As [`Self::listen`], for callers without threads: drive the task yourself.
@@ -138,25 +148,55 @@ impl Model {
             let message = format!("{} takes no context phrases", self.info.name);
             return Err(Error::new(ErrorCode::Unsupported, message));
         }
-        Ok(Box::new(Checked::new(self.engine.clone().listen(options)?)))
+        Ok(Box::new(Checked::new(guard(|| self.engine.clone().listen(options))?)))
     }
 
     pub fn speak(&self, options: &SpeakOptions) -> Result<Session> {
-        Ok(Session::spawn(self.speak_task(options)?))
+        Session::spawn(self.speak_task(options)?)
     }
 
     /// As [`Self::speak`], for callers without threads: drive the task yourself.
     pub fn speak_task(&self, options: &SpeakOptions) -> Result<Box<dyn Task>> {
-        self.engine.clone().speak(options)
+        guard(|| self.engine.clone().speak(options))
     }
 
     pub fn clean(&self, options: &CleanOptions) -> Result<Session> {
-        Ok(Session::spawn(self.engine.clone().clean(options)?))
+        Session::spawn(guard(|| self.engine.clone().clean(options))?)
     }
 
     /// The most likely language among `allowed` (empty: any) and its probability; `None` when nobody speaks.
     pub fn detect_language(&self, pcm: &[f32], sample_rate: u32, allowed: &[&str]) -> Result<Option<(String, f32)>> {
-        crate::task::check_audio(pcm)?;
-        self.engine.detect_language(pcm, sample_rate, allowed)
+        check_audio(pcm)?;
+        guard(|| self.engine.detect_language(pcm, sample_rate, allowed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_that_cannot_be_used_is_refused_before_loading() {
+        let (id, voice) = ("tinyasr-en-es-it-pt", "phonon-31m-en");
+        let files = |id: &str, size: fn(u64) -> u64| {
+            let files = &catalogue::find(id).unwrap().files;
+            files.iter().map(|f| (f.path.clone(), vec![0; size(f.size) as usize])).collect::<HashMap<_, _>>()
+        };
+        // (name, id, files, threads, code, what the message names)
+        let rows = [
+            ("unknown id", "nope", HashMap::new(), 1, ErrorCode::InvalidArgument, "nope"),
+            ("no threads", id, HashMap::new(), 0, ErrorCode::InvalidArgument, "threads is 0"),
+            ("absurd threads", id, HashMap::new(), 257, ErrorCode::InvalidArgument, "threads is 257"),
+            ("no files", id, HashMap::new(), 1, ErrorCode::Model, "fetch the model again"),
+            ("empty files", id, files(id, |_| 0), 1, ErrorCode::Model, "0 bytes, not"),
+            ("cut-off files", voice, files(voice, |size| size - 1), 1, ErrorCode::Model, "bytes, not"),
+        ];
+        for (name, id, files, threads, code, named) in rows {
+            let error = Model::from_files(id, files, threads).err().unwrap_or_else(|| panic!("{name}: loaded"));
+            assert_eq!(error.code, code, "{name}: {error}");
+            assert!(error.message.contains(named), "{name}: {error}");
+        }
+        // The right size, and nothing right inside.
+        assert!(Model::from_files(id, files(id, |size| size), 1).is_err());
     }
 }

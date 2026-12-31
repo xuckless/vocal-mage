@@ -159,7 +159,7 @@ typedef struct vm_model_config {
     size_t struct_size;
     const char *id;  /* a vm_model_info.id */
     const char *dir; /* the folder holding its files */
-    uint32_t threads; /* that its work may use at once; 1 or more */
+    uint32_t threads; /* that its work may use at once; 1 to 256 */
 } vm_model_config;
 
 typedef struct vm_stt_config {

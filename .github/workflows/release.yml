@@ -18,15 +18,14 @@ jobs:
   native:
     strategy:
       matrix:
-        # The oldest Linux runners: the libraries need a C library no older than the one they were built with.
         include:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-14, target: aarch64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,9 +33,9 @@ jobs:
       - uses: ./.github/actions/rust
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.23.4
 
-      - run: cargo build --release -p vocal-mage-ffi
+      - run: cargo build --locked --release -p vocal-mage-ffi
       - name: Library archive
         shell: bash
         env:
@@ -55,7 +54,7 @@ jobs:
         shell: bash
         working-directory: bindings/node
         run: |
-          npm install --ignore-scripts
+          npm ci --ignore-scripts
           npm run build
           npm test
           platform="npm/$(node -p 'process.platform + "-" + process.arch')"
@@ -72,7 +71,7 @@ jobs:
             if [ -f "$library" ]; then export VOCAL_MAGE_LIB="$PWD/$library"; fi
           done
           # The library is for arm64 alone, though this Python is universal.
-          if [ "$RUNNER_OS" = macOS ]; then export _PYTHON_HOST_PLATFORM=macosx-11.0-arm64; fi
+          if [ "$RUNNER_OS" = macOS ]; then export _PYTHON_HOST_PLATFORM=macosx-14.0-arm64; fi
           python -m pip wheel ./bindings/python --no-deps --wheel-dir dist
           python -m pip install dist/*.whl pytest
           python -m pytest bindings/python
@@ -93,14 +92,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
-        with:
-          args: --target wasm32-unknown-unknown
       - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
-          tool: wasm-pack
+          tool: wasm-pack@0.15.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.23.4
       - name: Web package
         working-directory: bindings/web
         run: |
@@ -115,8 +112,34 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
 
+  # Everything needed to build this version again without any registry.
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - name: Source with every dependency
+        env:
+          NAME: vocal-mage-${{ github.ref_name }}-source
+        run: |
+          mkdir -p "dist/$NAME"
+          git archive HEAD | tar -x -C "dist/$NAME"
+          cd "dist/$NAME"
+          printf '\n' >> .cargo/config.toml
+          cargo vendor --locked vendor >> .cargo/config.toml
+          cargo check --offline --locked -p vocal-mage-ffi
+          rm -rf target
+          tar -czf "../$NAME.tar.gz" -C .. "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: [native, web]
+    needs: [native, web, source]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -130,7 +153,7 @@ jobs:
           merge-multiple: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.23.4
       - name: Node package
         working-directory: bindings/node
         run: |

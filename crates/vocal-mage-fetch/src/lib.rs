@@ -42,5 +42,5 @@ pub fn fetch(options: &FetchOptions) -> Result<Session> {
     let info = catalogue::find(&options.model)
         .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, format!("unknown model {:?}", options.model)))?;
     let task = FetchTask::new(model_dir(options)?, info.files.clone(), options.proxy.as_deref())?;
-    Ok(Session::spawn(Box::new(task)))
+    Session::spawn(Box::new(task))
 }
