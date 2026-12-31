@@ -13,6 +13,8 @@ ptts = ["dep:ptts"]
 # Whisper has no voice detector of its own and borrows TinyASR's.
 whisper = ["tinyasr", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
 cleanup = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+# Tests that load real models from `VOCAL_MAGE_MODELS`, else `models/` at the workspace root.
+model-tests = []
 
 [dependencies]
 serde.workspace = true
