@@ -41,19 +41,19 @@ The dictation is the user turn, in the Qwen2.5 chat template. Decoding is greedy
 
 ## Speed and memory
 
-8-bit weights, 4 threads pinned to 4 performance cores (`RAYON_NUM_THREADS=4 taskset -c 0-7`) of an i7-14700F. The machine was busy with other work (load average 20 to 80 on 28 threads), so treat these as a floor.
+8-bit weights, 4 threads pinned to 4 performance cores (`RAYON_NUM_THREADS=4 taskset -c 0-7`) of an i7-14700F, two runs with a load average around 10 on 28 threads. Not measured on an idle machine or a laptop.
 
 | Measure | Result |
 |---|---|
-| Load | 3 to 8 s |
-| Short dictation (7 to 25 tokens out) | 0.8 to 4.9 s across runs |
-| 85-word dictation | 2.3 to 3.3 s |
-| Reading the prompt | 91 to 164 tokens/s |
-| Writing | 26 to 56 tokens/s |
-| Peak memory while loading | 2.1 GB |
+| Load | 2.5 s |
+| Short dictation (10 to 23 tokens out) | 0.8 to 1.2 s |
+| 85-word dictation | 2.9 to 3.8 s |
+| Reading the prompt | about 140 tokens/s |
+| Writing | 45 to 49 tokens/s |
+| Peak memory while loading | 2.1 to 2.2 GB |
 | Memory once loaded | 1.1 to 1.2 GB |
 
-With 8 threads on the same cores under the same load it wrote 16 tokens/s. On a busy machine, fewer threads are faster.
+Thread count matters on a busy machine: at a load average near 30, 4 threads wrote 56 tokens/s and 8 threads 16.
 
 ## Candidates compared
 
