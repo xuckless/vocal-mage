@@ -23,7 +23,10 @@ test-models:
 c-test:
     cargo test -p vocal-mage-ffi --test c
 
-# The C ABI's concurrency tests under thread sanitizer. Needs a nightly toolchain with rust-src.
-tsan toolchain="nightly":
-    RUSTFLAGS=-Zsanitizer=thread cargo +{{toolchain}} test -p vocal-mage-ffi --lib -Zbuild-std \
-        --target "$(rustc -vV | sed -n 's/^host: //p')"
+# The C ABI's concurrency tests and C programs under thread sanitizer. Needs clang and a nightly toolchain with
+# rust-src. One runtime, clang's, for the programs and the instrumented library. With `--features model-tests` the C
+# program that runs real engines is included.
+tsan toolchain="nightly" *args="":
+    RUSTFLAGS="-Zsanitizer=thread -Zexternal-clangrt -Clinker=clang -Clink-arg=-fsanitize=thread" \
+    CARGO_BUILD_TARGET="$(rustc -vV | sed -n 's/^host: //p')" CARGO_UNSTABLE_BUILD_STD=std VM_C_SANITIZER=thread \
+        cargo +{{toolchain}} test -p vocal-mage-ffi --lib --test c {{args}}

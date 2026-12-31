@@ -1,5 +1,5 @@
-//! The C programs in `tests/c`, compiled with clang under the address and undefined behaviour sanitizers and linked to
-//! the shared library.
+//! The C programs in `tests/c`, compiled with clang and linked to the shared library. They run under the address and
+//! undefined behaviour sanitizers, or those named in `VM_C_SANITIZER`.
 #![cfg(unix)]
 
 use std::ffi::OsStr;
@@ -34,7 +34,8 @@ fn run(name: &str, args: &[&OsStr]) {
     let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let compiled = Command::new("clang")
         .args(["-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror"])
-        .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        .arg(format!("-fsanitize={}", std::env::var("VM_C_SANITIZER").as_deref().unwrap_or("address,undefined")))
+        .arg("-fno-sanitize-recover=all")
         .arg("-I")
         .arg(crate_dir.join("include"))
         .arg(crate_dir.join("tests/c").join(format!("{name}.c")))
