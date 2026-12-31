@@ -1,0 +1,25 @@
+[package]
+name = "vocal-mage-dictation"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = "2.13"
+vocal-mage = { path = "../../../crates/vocal-mage", default-features = false, features = ["tinyasr", "whisper"] }
+vocal-mage-fetch = { path = "../../../crates/vocal-mage-fetch" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_8"] }
+
+[build-dependencies]
+tauri-build = "2"
+
+# Speech models are unusable unoptimized.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Its own workspace: the library's build must not pull in a GUI toolkit.
+[workspace]
