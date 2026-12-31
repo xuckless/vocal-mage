@@ -2025,6 +2025,7 @@ dependencies = [
 name = "vocal-mage-ffi"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "vocal-mage",
  "vocal-mage-fetch",
 ]
