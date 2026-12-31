@@ -67,4 +67,4 @@ jobs:
       - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-deny
-      - run: cargo deny --config .github/deny.toml check licenses
+      - run: cargo deny check licenses
