@@ -182,6 +182,11 @@ pub fn events_json(ev: &[Event]) -> String {
                 push_fixed(&mut o, *p, 3);
                 o.push('}');
             }
+            Event::Silence { at } => {
+                o.push_str("{\"type\":\"silence\",\"at\":");
+                push_fixed(&mut o, *at, 2);
+                o.push('}');
+            }
         }
     }
     o.push(']');

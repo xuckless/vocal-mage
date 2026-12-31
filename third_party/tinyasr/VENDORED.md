@@ -8,3 +8,8 @@
 
 - Only `src/`, `Cargo.toml` and `LICENSE` are kept.
 - `Cargo.toml`: `[profile]` and `readme` removed, `publish = false` added.
+- `src/model.rs`: `Stream` no longer borrows the model; `accept`, `finish` and `window` take it, so a session can own its models.
+- `src/session.rs`: `Session::shared` holds an `Arc<Models>` (beside `new`, which borrows). A sentence ended by silence alone now emits `Event::Silence`, and a new session no longer emits an empty `Partial`.
+- `src/lib.rs`: `Event::Silence` added. `Options::clock` must be `Send`, so a session can move between threads.
+- `src/ffi.rs`: `Event::Silence` written as `{"type":"silence","at":...}`.
+- `src/lid/mod.rs`: `allows` made public, to reject a list of languages the model knows none of.

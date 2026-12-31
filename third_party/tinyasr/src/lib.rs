@@ -133,6 +133,9 @@ pub enum Event {
     Partial { open: Vec<Word>, tail: Vec<Word> },
     /// Diagnostics: the end-of-turn head at a pause (time s, P(the speaker has finished)).
     Eou { at: f32, p: f32 },
+    /// So much silence (3 s; 1.6 s without the end-of-turn head) that the sentence was ended without the head
+    /// having said so (time s).
+    Silence { at: f32 },
 }
 
 /// The model files, as bytes.
@@ -257,7 +260,7 @@ impl Models {
 pub struct Options {
     /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
     /// slow device; without a clock their time is estimated as `decode_rtf` x the audio.
-    pub clock: Option<Box<dyn Fn() -> f64>>,
+    pub clock: Option<Box<dyn Fn() -> f64 + Send>>,
     pub decode_rtf: f32,
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.

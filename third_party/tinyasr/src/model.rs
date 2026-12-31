@@ -2493,7 +2493,7 @@ impl Model {
         self.head.is_some()
     }
 
-    pub fn stream(&self, lang: usize) -> Stream<'_> {
+    pub fn stream(&self, lang: usize) -> Stream {
         Stream::new(self, lang)
     }
 
@@ -2528,8 +2528,7 @@ impl Decoding {
 
 /// Feature frames per chunk window and per step: 2 * chunk + 13 (7 for the convolutions, 6 for ConvNeXt), and
 /// 2 * chunk.
-pub struct Stream<'m> {
-    m: &'m Model,
+pub struct Stream {
     lang: usize,
     fb: Fbank,
     audio: Vec<f32>, // samples from `audio0` on (what the next feature frames read)
@@ -2549,8 +2548,9 @@ pub struct Stream<'m> {
     zap_feats: Vec<f32>, // sliding fbank window for Zapformer live streaming
 }
 
-impl<'m> Stream<'m> {
-    fn new(m: &'m Model, lang: usize) -> Stream<'m> {
+// Every method that runs the network takes the model the stream was made from, so a session can own both.
+impl Stream {
+    fn new(m: &Model, lang: usize) -> Stream {
         let states = m
             .stacks
             .iter()
@@ -2570,7 +2570,6 @@ impl<'m> Stream<'m> {
             })
             .collect();
         Stream {
-            m,
             lang,
             fb: Fbank::new(),
             audio: Vec::new(),
@@ -2590,12 +2589,12 @@ impl<'m> Stream<'m> {
         }
     }
 
-    pub fn window(&self) -> usize {
-        2 * self.m.chunk + 13
+    pub fn window(m: &Model) -> usize {
+        2 * m.chunk + 13
     }
 
     /// Feed 16 kHz audio; returns the tokens decoded from the chunks it completed.
-    pub fn accept(&mut self, x: &[f32]) -> Vec<Token> {
+    pub fn accept(&mut self, m: &Model, x: &[f32]) -> Vec<Token> {
         self.audio.extend_from_slice(x);
         let n = self.audio0 + self.audio.len();
         let ready = if self.finished { Fbank::num_frames(n) } else { Fbank::num_ready(n) };
@@ -2605,10 +2604,10 @@ impl<'m> Stream<'m> {
             self.nfeat = ready;
         }
         let mut out = Vec::new();
-        let (win, step) = (self.window(), 2 * self.m.chunk);
+        let (win, step) = (Self::window(m), 2 * m.chunk);
         while self.chunks * step + win <= self.nfeat {
             let s = self.chunks * step - self.feat0;
-            let t = self.chunk(&self.feats[s * BINS..(s + win) * BINS].to_vec());
+            let t = self.chunk(m, &self.feats[s * BINS..(s + win) * BINS].to_vec());
             out.extend(t);
             self.chunks += 1;
         }
@@ -2627,17 +2626,16 @@ impl<'m> Stream<'m> {
     }
 
     /// End of input: pad with silence so the last audio goes through (like sherpa-onnx's tail padding).
-    pub fn finish(&mut self) -> Vec<Token> {
-        let pad = vec![0.0; (self.window() * 160).max(16000)];
-        let mut out = self.accept(&pad);
+    pub fn finish(&mut self, m: &Model) -> Vec<Token> {
+        let pad = vec![0.0; (Self::window(m) * 160).max(16000)];
+        let mut out = self.accept(m, &pad);
         self.finished = true;
-        out.extend(self.accept(&[]));
+        out.extend(self.accept(m, &[]));
         out
     }
 
-    fn chunk(&mut self, feats: &[f32]) -> Vec<Token> {
-        let m = self.m;
-        let win = self.window();
+    fn chunk(&mut self, m: &Model, feats: &[f32]) -> Vec<Token> {
+        let win = Self::window(m);
         if let Some(z) = &m.zap {
             // Sliding causal chunked window for Zapformer live streaming (memory-bounded to ~left_context + chunk)
             let step = 2 * m.chunk;
