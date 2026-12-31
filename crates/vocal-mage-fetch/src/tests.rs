@@ -127,6 +127,7 @@ fn listing(dir: &Path) -> Vec<String> {
 fn downloads_verify_resume_and_fail_cleanly() {
     let data = payload();
     let half = data.len() / 2;
+    let long = 2 * CHUNK + 10;
     struct Row {
         name: &'static str,
         serve: Serve,
@@ -157,11 +158,14 @@ fn downloads_verify_resume_and_fail_cleanly() {
         Row { partial: gz_len / 2, gzip: true, ranges: resumed(gz_len / 2), ..ok("resume gzip") },
         Row { partial: data.len(), ranges: vec![], ..ok("whole partial needs no request") },
         Row { partial: data.len() + 1, ..ok("oversized partial is dropped") },
+        // The partial is longer than the first progress reports, and the whole answer is used as it is.
+        Row { serve: Serve::IgnoresRange, partial: long, ranges: resumed(long), ..ok("server ignores range") },
         Row {
             serve: Serve::IgnoresRange,
-            partial: half,
-            ranges: vec![format!("bytes={half}-"), String::new()],
-            ..ok("server ignores range")
+            partial: long,
+            gzip: true,
+            ranges: resumed(long),
+            ..ok("server ignores range, gzip")
         },
         Row { bad_hash: true, expect: Err(ErrorCode::Model), ..base("checksum mismatch") },
         Row { bad_hash: true, gzip: true, expect: Err(ErrorCode::Model), ..base("gzip checksum mismatch") },

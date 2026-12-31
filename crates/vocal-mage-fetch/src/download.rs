@@ -28,6 +28,8 @@ pub(crate) struct FetchTask {
     index: usize,
     /// Bytes of the files before it.
     completed: u64,
+    /// The most ever reported: a file that starts over must not move the progress back.
+    reported: u64,
     state: State,
     buffer: Vec<u8>,
 }
@@ -170,12 +172,13 @@ impl FetchTask {
             .build()
             .into();
         let buffer = vec![0; CHUNK];
-        Ok(Self { dir, files, agent, lock: None, index: 0, completed: 0, state: State::Locking, buffer })
+        Ok(Self { dir, files, agent, lock: None, index: 0, completed: 0, reported: 0, state: State::Locking, buffer })
     }
 
-    fn progress(&self, received: u64) -> Step {
+    fn progress(&mut self, received: u64) -> Step {
+        self.reported = self.reported.max(self.completed + received);
         let total = self.files.iter().map(|f| f.size).sum();
-        Step::Event(Event::Progress { done: self.completed + received, total })
+        Step::Event(Event::Progress { done: self.reported, total })
     }
 
     fn advance(&mut self, state: State) -> Result<(State, Step)> {
@@ -238,9 +241,12 @@ impl FetchTask {
             }
             let response = request.call().map_err(|e| network(file, e))?;
             if received > 0 && response.status() != 206 {
-                // The server will not resume: start this file over.
-                download.partial.set_len(0).map_err(disk)?;
-                return Ok((State::Checking, Step::Working));
+                // The server will not resume: this answer is the whole file, so start over with it.
+                let Download { paths, partial, unpacked, .. } = *download;
+                partial.set_len(0).map_err(disk)?;
+                // Closed before reopening: a decoder writes out what it holds when dropped.
+                drop((partial, unpacked));
+                download = Box::new(Download::open(paths, file)?);
             }
             download.body = Some(response.into_body().into_reader());
             return Ok((State::Downloading(download), Step::Working));
