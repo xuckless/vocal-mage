@@ -68,3 +68,34 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check licenses
+
+  c:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - uses: ./.github/actions/rust
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: just
+      - run: just c-test
+      - run: just tsan
+
+  abi:
+    # The first push of a branch has no earlier header to compare with.
+    if: github.event.before != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compare the C header with the previous one
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEADER: crates/vocal-mage-ffi/include/vocal_mage.h
+        run: |
+          git show "$BASE:$HEADER" > "$RUNNER_TEMP/old.h"
+          python3 .github/abi_check.py "$RUNNER_TEMP/old.h" "$HEADER"
