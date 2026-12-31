@@ -1,0 +1,135 @@
+name: Release
+
+# Attaches everything to a draft release. Nothing is published to a package registry.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - run: cargo build --release -p vocal-mage-ffi
+      - name: Library archive
+        shell: bash
+        env:
+          NAME: vocal-mage-${{ github.ref_name }}-${{ matrix.target }}
+        run: |
+          mkdir -p "dist/$NAME/include" "dist/$NAME/lib"
+          cp LICENSE THIRD_PARTY.md "dist/$NAME/"
+          cp crates/vocal-mage-ffi/include/vocal_mage.h "dist/$NAME/include/"
+          for library in target/release/*vocal_mage.{so,dylib,dll,a,lib} target/release/vocal_mage.dll.lib; do
+            if [ -f "$library" ]; then cp "$library" "dist/$NAME/lib/"; fi
+          done
+          test -n "$(ls "dist/$NAME/lib")"
+          tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+
+      - name: Node prebuild
+        shell: bash
+        working-directory: bindings/node
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          npm install
+          npm run build --if-present
+          find . -name '*.node' -not -path './node_modules/*' | tar -cf "../../dist/node-$TARGET.tar" -T -
+
+      - name: Python wheels
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        with:
+          package-dir: bindings/python
+          output-dir: dist
+        env:
+          CIBW_ARCHS: auto64
+          CIBW_SKIP: "*-musllinux_*"
+          # The manylinux images have no Rust.
+          CIBW_BEFORE_ALL_LINUX: curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          CIBW_ENVIRONMENT_LINUX: PATH="$HOME/.cargo/bin:$PATH"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar
+            dist/*.whl
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          args: --target wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Web package
+        working-directory: bindings/web
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          npm install
+          npm run build --if-present
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  release:
+    needs: [native, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Node package with every prebuild
+        working-directory: bindings/node
+        run: |
+          for prebuild in "$GITHUB_WORKSPACE"/dist/node-*.tar; do tar -xf "$prebuild"; rm "$prebuild"; done
+          # Platforms sharing a file name would have overwritten each other.
+          test "$(find . -name '*.node' | wc -l)" -ge 4
+          npm install --ignore-scripts
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --generate-notes
