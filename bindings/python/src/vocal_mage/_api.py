@@ -1,18 +1,33 @@
-"""Catalogue, models and sessions."""
+"""Catalogue, models and sessions.
+
+Every option is required and written out. A missing, unknown or wrongly typed one is `invalid_argument`.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import functools
+import inspect
 import os
 import threading
+import warnings
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
-from ._events import FINAL, ErrorEvent, Event, Progress, read
-from ._ffi import Handle, VocalMageError, c_value, check, config, ffi, lib, new, string
+from ._events import (
+    FINAL,
+    Event,
+    Progress,
+    Speech,
+    Transcription,
+    WarningEvent,
+    read_event,
+    read_speech,
+    read_transcription,
+)
+from ._ffi import CODES, Handle, VocalMageError, c_strings, call, config, ffi, invalid, lib, new, string
 
 # Waits are cut into slices so that Ctrl-C is seen between them.
 _WAIT_SLICE_MS = 100
@@ -33,6 +48,24 @@ _CAPABILITIES = {
 }
 # Buffer format of the samples: C array type and push function.
 _PCM = {"f": ("float[]", lib.vm_push_f32), "h": ("int16_t[]", lib.vm_push_i16)}
+
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+
+
+def _explicit(function: Callable[_Params, _Result]) -> Callable[_Params, _Result]:
+    """Report a missing or unknown option as `invalid_argument`, like any other bad one."""
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def checked(*args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError as error:
+            raise invalid(f"{function.__name__}: {error}") from None
+        return function(*args, **kwargs)
+
+    return checked
 
 
 @dataclass(frozen=True)
@@ -85,18 +118,48 @@ def catalogue() -> tuple[ModelInfo, ...]:
     )
 
 
-def _samples(pcm: Any) -> memoryview:
-    view = memoryview(pcm)
-    if view.ndim != 1 or not view.c_contiguous or view.format.lstrip("@=<") not in _PCM:
-        raise VocalMageError("invalid_argument", "audio must be a contiguous mono buffer of float32 or int16")
-    return view
+def _view(pcm: Any) -> tuple[memoryview, str]:
+    try:
+        view = memoryview(pcm)
+    except TypeError:
+        raise invalid("pcm must be a buffer of float32 or int16") from None
+    kind = view.format.lstrip("@=<")
+    if view.ndim != 1 or not view.c_contiguous or kind not in _PCM:
+        raise invalid("pcm must be a contiguous mono buffer of float32 or int16")
+    return view, kind
+
+
+def _float32(pcm: Any) -> tuple[Any, int]:
+    """For the calls that take only float32: int16 is scaled to [-1, 1)."""
+    view, kind = _view(pcm)
+    if kind == "h":
+        view = memoryview(array("f", (sample / 32768 for sample in view.tolist())))
+    return ffi.from_buffer("float[]", view), len(view)
+
+
+def _utf8(name: str, text: Any) -> bytes:
+    if not isinstance(text, str):
+        raise invalid(f"{name} must be a str")
+    return text.encode()
+
+
+def _stt_config(language: str, sample_rate: int, context: Sequence[str]) -> tuple[Any, Any]:
+    terms, strings = c_strings("context", context)
+    cfg, alive = config(
+        "vm_stt_config", language=language, sample_rate=sample_rate, context=terms, context_len=len(strings)
+    )
+    return cfg, (alive, strings)
 
 
 class Session:
-    """One listening stretch or one spoken reply. Iterate it, or `async for` it, to read its events."""
+    """One listening stretch or one spoken reply. Iterate it, or `async for` it, to read its events.
+
+    A failed session raises `VocalMageError` from the iteration. Leaving a loop neither cancels nor closes: call
+    `cancel()` or `close()`, or use a `with` statement.
+    """
 
     def __init__(self, pointer: Any) -> None:
-        self._handle = Handle(pointer, lib.vm_session_free)
+        self._handle = Handle(pointer, lib.vm_session_free, "session")
         self._reading = threading.Lock()
         self._ended = False
 
@@ -108,26 +171,25 @@ class Session:
         with self._handle.use() as pointer:
             if isinstance(data, str):
                 utf8 = data.encode()
-                check(lib.vm_push_text(pointer, utf8, len(utf8)))
+                call(lib.vm_push_text, pointer, utf8, len(utf8))
                 return
-            view = _samples(data)
-            kind, push = _PCM[view.format.lstrip("@=<")]
-            check(push(pointer, ffi.from_buffer(kind, view), len(view)))
+            view, kind = _view(data)
+            array_type, push = _PCM[kind]
+            call(push, pointer, ffi.from_buffer(array_type, view), len(view))
 
     def finish(self) -> None:
         """No more input."""
         with self._handle.use() as pointer:
-            check(lib.vm_finish(pointer))
+            call(lib.vm_finish, pointer)
 
     def cancel(self) -> None:
+        """Discard queued input and unread events."""
         with self._handle.use() as pointer:
-            check(lib.vm_cancel(pointer))
+            call(lib.vm_cancel, pointer)
 
     def close(self) -> None:
         """Cancel if still running and release. A thread or task waiting for an event gets `Cancelled`."""
-        with contextlib.suppress(VocalMageError):  # closed already
-            self.cancel()
-        self._handle.close()
+        self._handle.close(lambda pointer: call(lib.vm_cancel, pointer))
 
     def _read(self, pointer: Any, timeout_ms: int) -> Event | None:
         """The next event, or None if there is none yet. `_ended` is set once there never will be."""
@@ -136,14 +198,16 @@ class Session:
             return None
         try:
             out = ffi.new("vm_event **")
-            status = lib.vm_next(pointer, timeout_ms, out)
+            status = call(lib.vm_next, pointer, timeout_ms, out)
             if status == lib.VM_TIMEOUT:
                 return None
             if status == lib.VM_END:
                 self._ended = True
                 return None
-            check(status)
-            event = read(out[0])
+            if out[0].type == lib.VM_EVENT_ERROR:
+                self._ended = True
+                raise VocalMageError(CODES[out[0].code], string(out[0].text))
+            event = read_event(out[0])
             self._ended = isinstance(event, FINAL)
             return event
         finally:
@@ -186,54 +250,76 @@ class Model:
     """A loaded model, shared by any number of sessions. Get one from `load_model`."""
 
     def __init__(self, pointer: Any) -> None:
-        self._handle = Handle(pointer, lib.vm_model_free)
+        self._handle = Handle(pointer, lib.vm_model_free, "model")
 
-    def listen(self, language: str, sample_rate: int, context: Sequence[str] = ()) -> Session:
-        """Speech to text. `context` holds names and terms to favour."""
-        terms = [c_value(term) for term in context]
-        cfg, _alive = config(
-            "vm_stt_config",
-            language=language,
-            sample_rate=sample_rate,
-            context=ffi.new("char *[]", terms) if terms else None,
-            context_len=len(terms),
-        )
+    @_explicit
+    def listen(self, *, language: str, sample_rate: int, context: Sequence[str]) -> Session:
+        """Live speech to text. `context` holds names and terms to favour, empty for none."""
+        cfg, _alive = _stt_config(language, sample_rate, context)
         with self._handle.use() as pointer:
             return Session(new("vm_session", lib.vm_stt_new, pointer, cfg))
 
-    def speak(self, language: str, voice: str | None = None) -> Session:
-        """Text to speech. Without a voice, the model's first."""
-        cfg, _alive = config("vm_tts_config", language=language, voice=voice)
+    @_explicit
+    def transcribe(self, *, pcm: Any, language: str, sample_rate: int, context: Sequence[str]) -> Transcription:
+        """Speech to text in one call. Blocks until done."""
+        cfg, _alive = _stt_config(language, sample_rate, context)
+        samples, count = _float32(pcm)
+        with self._handle.use() as pointer:
+            result = new("vm_result", lib.vm_transcribe, pointer, cfg, samples, count)
+        try:
+            return read_transcription(result)
+        finally:
+            lib.vm_result_free(result)
+
+    @_explicit
+    def speak(self, *, language: str, voice: str, seed: int) -> Session:
+        """Live text to speech."""
+        cfg, _alive = config("vm_tts_config", language=language, voice=voice, seed=seed)
         with self._handle.use() as pointer:
             return Session(new("vm_session", lib.vm_tts_new, pointer, cfg))
 
-    def clean(self, language: str) -> Session:
+    @_explicit
+    def synthesize(self, *, text: str, language: str, voice: str, seed: int) -> Speech:
+        """Text to speech in one call. Blocks until done."""
+        cfg, _alive = config("vm_tts_config", language=language, voice=voice, seed=seed)
+        utf8 = _utf8("text", text)
+        with self._handle.use() as pointer:
+            result = new("vm_result", lib.vm_speak, pointer, cfg, utf8, len(utf8))
+        try:
+            return read_speech(result)
+        finally:
+            lib.vm_result_free(result)
+
+    @_explicit
+    def clean(self, *, language: str) -> Session:
         """Turn rambling dictation into clean text."""
         cfg, _alive = config("vm_clean_config", language=language)
         with self._handle.use() as pointer:
             return Session(new("vm_session", lib.vm_clean_new, pointer, cfg))
 
-    def detect_language(self, pcm: Any, sample_rate: int, allowed: Sequence[str] = ()) -> tuple[str, float] | None:
-        """The spoken language and its probability, or None when nobody speaks. Blocks."""
-        view = _samples(pcm)
-        if view.format.lstrip("@=<") == "h":
-            view = memoryview(array("f", (sample / 32768 for sample in view.tolist())))
-        codes = [c_value(code) for code in allowed]
+    @_explicit
+    def detect_language(self, *, pcm: Any, sample_rate: int, allowed: Sequence[str]) -> tuple[str, float] | None:
+        """The spoken language and its probability, or None when nobody speaks. `allowed` is empty for any. Blocks."""
+        samples, count = _float32(pcm)
+        codes, strings = c_strings("allowed", allowed)
+        try:
+            rate = ffi.new("uint32_t *", sample_rate)[0]
+        except (TypeError, OverflowError) as error:
+            raise invalid(f"sample_rate: {error}") from None
         language = ffi.new("char[]", 32)
         probability = ffi.new("float *")
         with self._handle.use() as pointer:
-            check(
-                lib.vm_detect_language(
-                    pointer,
-                    ffi.from_buffer("float[]", view),
-                    len(view),
-                    sample_rate,
-                    ffi.new("char *[]", codes) if codes else ffi.NULL,
-                    len(codes),
-                    language,
-                    len(language),
-                    probability,
-                )
+            call(
+                lib.vm_detect_language,
+                pointer,
+                samples,
+                count,
+                rate,
+                codes,
+                len(strings),
+                language,
+                len(language),
+                probability,
             )
         code = string(language)
         return (code, probability[0]) if code else None
@@ -249,25 +335,38 @@ class Model:
         self.close()
 
 
-def load_model(
+@_explicit
+def fetch_model(
+    *,
     id: str,
-    dir: str | os.PathLike[str] | None = None,
-    cache_dir: str | os.PathLike[str] | None = None,
-    on_progress: Callable[[int, int], object] | None = None,
-) -> Model:
-    """Load a catalogue model from `dir`. Without `dir`, first download what is missing into `cache_dir`
-    (by default a per-user folder), calling `on_progress(bytes_done, bytes_total)`."""
-    if dir is None:
-        fetch, _alive = config("vm_fetch_config", id=id, cache_dir=cache_dir)
-        with Session(new("vm_session", lib.vm_fetch_new, fetch)) as download:
-            for event in download:
-                match event:
-                    case Progress(done, total) if on_progress:
-                        on_progress(done, total)
-                    case ErrorEvent(code, message):
-                        raise VocalMageError(code, message)
-        path = ffi.new("char[]", _PATH_CAP)
-        check(lib.vm_fetch_dir(fetch, path, _PATH_CAP, ffi.new("size_t *")))
-        dir = string(path)
-    cfg, _alive = config("vm_model_config", id=id, dir=dir)
+    cache_dir: str | os.PathLike[str],
+    proxy: str | None,
+    on_progress: Callable[[int, int], object] | None,
+) -> str:
+    """Download what is missing of a catalogue model into `cache_dir` and return the model's folder. The only call
+    that uses the network. `proxy` is "http://host:port" or None to connect directly. `on_progress` gets
+    `(bytes_done, bytes_total)`. Anything that went wrong short of failing is raised through `warnings.warn`."""
+    if on_progress is not None and not callable(on_progress):
+        raise invalid("on_progress must be callable or None")
+    cfg, _alive = config(
+        "vm_fetch_config", id=id, cache_dir=cache_dir, proxy=ffi.NULL if proxy is None else proxy
+    )
+    with Session(new("vm_session", lib.vm_fetch_new, cfg)) as download:
+        for event in download:
+            match event:
+                case Progress(done, total) if on_progress:
+                    on_progress(done, total)
+                case WarningEvent(code, message):
+                    # The return value is the folder, so Python's warning channel carries these.
+                    warnings.warn(f"{code}: {message}", stacklevel=3)
+    path = ffi.new("char[]", _PATH_CAP)
+    call(lib.vm_fetch_dir, cfg, path, _PATH_CAP, ffi.new("size_t *"))
+    return string(path)
+
+
+@_explicit
+def load_model(*, id: str, dir: str | os.PathLike[str], threads: int) -> Model:
+    """Load a catalogue model from the folder holding its files, to use at most `threads` threads at once. Never
+    downloads."""
+    cfg, _alive = config("vm_model_config", id=id, dir=dir, threads=threads)
     return Model(new("vm_model", lib.vm_model_load, cfg))

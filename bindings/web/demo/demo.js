@@ -1,14 +1,20 @@
-import { loadModel } from '../src/index.js';
+import { fetchModel, loadModel } from '../src/index.js';
 
 const $ = (id) => document.getElementById(id);
-// ?models=/models loads from the local server instead of downloading.
-const baseUrl = new URLSearchParams(location.search).get('models') ?? undefined;
-const load = (id) =>
-  loadModel(id, {
+// ?mirror=/mirror fetches from the local server instead of upstream.
+const baseUrl = new URLSearchParams(location.search).get('mirror');
+const load = async (id) => {
+  const fetched = await fetchModel({
+    id,
+    cacheName: 'vocal-mage-demo',
     baseUrl,
     onProgress: ({ done, total }) => ($('status').textContent = `${id}: ${Math.round((100 * done) / total)}%`),
+    signal: null,
   });
+  return loadModel({ ...fetched, threads: 1 });
+};
 const join = (words) => words.map((w) => (w.join ? '' : ' ') + w.text).join('');
+const show = (error) => ($('status').textContent = `${error.code ?? error.name}: ${error.message}`);
 
 $('start').onclick = async () => {
   $('start').disabled = true;
@@ -33,25 +39,26 @@ $('start').onclick = async () => {
     };
     const say = async (text) => {
       interrupt();
-      reply = speaker.speak({ language: 'en' });
+      reply = speaker.speak({ language: 'en', voice: speaker.info.voices[0].id, seed: 1 });
       reply.push(text);
       reply.finish();
       for await (const event of reply) {
         if (event.type === 'audio') playback.port.postMessage(event.samples, [event.samples.buffer]);
-        if (event.type === 'error') $('status').textContent = event.message;
+        if (event.type === 'warning') show({ name: event.code, message: event.message });
       }
     };
-    $('say').onclick = () => say($('text').value);
+    $('say').onclick = () => say($('text').value).catch(show);
     $('say').disabled = false;
 
-    const session = listener.listen({ language: 'en', sampleRate: input.sampleRate });
+    const session = listener.listen({ language: 'en', sampleRate: input.sampleRate, context: [] });
     const capture = new AudioWorkletNode(input, 'capture', { numberOfOutputs: 0 });
     capture.port.onmessage = ({ data }) => {
       try {
         session.push(data);
       } catch (error) {
-        // A machine that cannot keep up loses live audio rather than falling ever further behind.
-        if (error.code !== 'would_block') throw error;
+        // A machine that cannot keep up loses live audio rather than falling ever further behind, and says so.
+        show(error);
+        if (error.code !== 'would_block') capture.port.onmessage = null;
       }
     };
     input.createMediaStreamSource(stream).connect(capture);
@@ -68,13 +75,13 @@ $('start').onclick = async () => {
         $('draft').textContent = '';
       }
       if (event.type === 'endOfTurn' && turn.trim()) {
-        say(`You said: ${turn}`);
+        say(`You said: ${turn}`).catch(show);
         turn = '';
       }
-      if (event.type === 'error') $('status').textContent = event.message;
+      if (event.type === 'warning') show({ name: event.code, message: event.message });
     }
   } catch (error) {
-    $('status').textContent = error.message;
+    show(error);
     $('start').disabled = false;
   }
 };

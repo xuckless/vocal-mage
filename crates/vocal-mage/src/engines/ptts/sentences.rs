@@ -52,14 +52,14 @@ impl Splitter {
                 (_, Some(limit)) => cut(&self.buffer[..limit]),
                 (None, None) => return sentences,
             };
-            sentences.extend(spoken(&self.buffer[..end]));
+            sentences.extend(trimmed(&self.buffer[..end]));
             self.buffer.drain(..end);
         }
     }
 
     /// The rest, once no more text will come.
     pub(super) fn finish(self) -> Option<String> {
-        spoken(&self.buffer)
+        trimmed(&self.buffer)
     }
 
     /// Where the first complete sentence in the buffer ends.
@@ -120,9 +120,10 @@ impl Splitter {
     }
 }
 
-/// `text` trimmed, unless there is nothing in it to say.
-fn spoken(text: &str) -> Option<String> {
-    text.chars().any(char::is_alphanumeric).then(|| text.trim().to_string())
+/// `text` trimmed, unless that leaves nothing. One without a word in it is kept, for the engine to report.
+fn trimmed(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Where to cut an overlong sentence: after its last clause mark, else at its last space, else at its end.
@@ -152,7 +153,7 @@ mod tests {
     const ROWS: &[(&str, &str, &str, &[&str])] = &[
         ("empty", "en", "", &[]),
         ("whitespace", "en", " \n\t ", &[]),
-        ("marks only", "en", "... !? — .", &[]),
+        ("marks only", "en", "... !? — .", &["...", "!?", "— ."]),
         ("two sentences", "en", "Hello there. How are you?", &["Hello there.", "How are you?"]),
         ("no terminal punctuation", "en", "just a few words", &["just a few words"]),
         ("abbreviations", "en", "Dr. Smith met Mrs. Jones on St. Mark Road. They left.", &["Dr. Smith met Mrs. Jones on St. Mark Road.", "They left."]),

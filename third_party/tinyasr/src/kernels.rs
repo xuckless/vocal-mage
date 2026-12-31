@@ -1401,17 +1401,6 @@ pub fn path() -> Path {
         *P.get_or_init(|| {
             let mmla = std::arch::is_aarch64_feature_detected!("i8mm");
             let dot = std::arch::is_aarch64_feature_detected!("dotprod");
-            if std::env::var("INT8_DOT").is_ok_and(|v| v == "0") {
-                return Path::F32;
-            }
-            match std::env::var("TINYASR_KERNEL").as_deref() {
-                Ok("f32") => return Path::F32,
-                Ok("scalar") => return Path::Scalar,
-                Ok("neon") => return Path::Neon,
-                Ok("dot") if dot => return Path::Dot,
-                Ok("i8mm") if mmla && dot => return Path::Mmla,
-                _ => {}
-            }
             // On Apple Silicon, sdot matches smmla's peak int8 MACs/cycle without row-pair interleaving or m=1 waste.
             if mmla && dot && !cfg!(target_vendor = "apple") {
                 Path::Mmla
@@ -1444,35 +1433,20 @@ pub fn path() -> Path {
     }
     #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux"), feature = "std"))]
     {
-        static P: std::sync::OnceLock<Path> = std::sync::OnceLock::new();
-        *P.get_or_init(|| {
-            if std::env::var("INT8_DOT").is_ok_and(|v| v == "0") {
-                return Path::F32;
-            }
-            match std::env::var("TINYASR_KERNEL").as_deref() {
-                Ok("f32") => Path::F32,
-                Ok("scalar") => Path::Scalar,
-                _ => Path::Neon,
-            }
-        })
+        Path::Neon
     }
     #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux"), not(feature = "std")))]
     return Path::Neon;
     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")), all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
-        // the integer arithmetic of the ARM kernels: x86-64 with AVX by default (its own kernels, the same results),
-        // TINYASR_INT8=scalar (portable); TINYASR_INT8=0 or no AVX: f32
+        // the integer arithmetic of the ARM kernels: x86-64 with AVX (its own kernels, the same results); no AVX: f32
         #[cfg(feature = "std")]
         {
-            static P: std::sync::OnceLock<Path> = std::sync::OnceLock::new();
-            *P.get_or_init(|| match std::env::var("TINYASR_INT8").as_deref() {
-                Ok("0") => Path::F32,
-                Ok("scalar") => Path::Scalar,
-                #[cfg(target_arch = "x86_64")]
-                _ if x86() >= X86::Avx => Path::X86,
-                Ok("1") => Path::Scalar,
-                _ => Path::F32,
-            })
+            #[cfg(target_arch = "x86_64")]
+            if x86() >= X86::Avx {
+                return Path::X86;
+            }
+            Path::F32
         }
         #[cfg(not(feature = "std"))]
         {
@@ -4406,13 +4380,7 @@ pub fn x86() -> X86 {
         use std::arch::is_x86_feature_detected as has;
         let avx2 = has!("avx2") && has!("fma");
         let avx512 = avx2 && has!("avx512f") && has!("avx512bw") && has!("avx512dq") && has!("avx512vl");
-        let l = if avx512 { X86::Avx512 } else if avx2 { X86::Avx2 } else if has!("avx") { X86::Avx } else { X86::Sse2 };
-        match std::env::var("TINYASR_X86").as_deref() {
-            Ok("sse2") => X86::Sse2,
-            Ok("avx") => l.min(X86::Avx),
-            Ok("avx2") => l.min(X86::Avx2),
-            _ => l,
-        }
+        if avx512 { X86::Avx512 } else if avx2 { X86::Avx2 } else if has!("avx") { X86::Avx } else { X86::Sse2 }
     };
     #[cfg(not(feature = "std"))]
     let l = if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl")) {
@@ -4509,10 +4477,9 @@ pub fn int_x86() -> IntX86 {
         *K.get_or_init(|| {
             use std::arch::is_x86_feature_detected as has;
             let lvl = x86();
-            let forced = std::env::var("TINYASR_INT_X86");
-            if lvl >= X86::Avx512 && has!("avx512vnni") && forced.as_deref().is_err() {
+            if lvl >= X86::Avx512 && has!("avx512vnni") {
                 IntX86::Avx512Vnni
-            } else if lvl >= X86::Avx2 && has!("avxvnni") && forced.as_deref() != Ok("avx2") {
+            } else if lvl >= X86::Avx2 && has!("avxvnni") {
                 IntX86::AvxVnni
             } else if lvl >= X86::Avx2 {
                 IntX86::Avx2

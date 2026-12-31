@@ -228,6 +228,7 @@ impl Session {
 
     /// Copies `pcm` and returns at once.
     pub fn push_f32(&self, pcm: &[f32]) -> Result<()> {
+        crate::task::check_audio(pcm)?;
         self.push(Input::Audio(pcm.to_vec()))
     }
 

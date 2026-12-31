@@ -6,63 +6,84 @@ On-device speech to text and text to speech. Python 3.10 or newer.
 pip install vocal-mage
 ```
 
-Your app keeps its microphone and speakers: audio or text goes in, events come out.
+Your app keeps its microphone and speakers: audio or text goes in, results come out. Every option is required; there
+are no defaults and no environment variables.
 
-## Listen
+## One call
 
 ```python
 import vocal_mage as vm
 
-model = vm.load_model("tinyasr-en-es-it-pt", on_progress=lambda done, total: print(done, "/", total))
+folder = vm.fetch_model(id="tinyasr-en-es-it-pt", cache_dir="models", proxy=None, on_progress=None)
 
-with model.listen("en", sample_rate=48000) as session:
-    # In your audio callback: session.push(pcm), a mono float32 or int16 buffer
-    # (array.array, memoryview or a one-dimensional numpy array). Call session.finish() at the end.
+with vm.load_model(id="tinyasr-en-es-it-pt", dir=folder, threads=4) as model:
+    result = model.transcribe(pcm=pcm, language="en", sample_rate=16000, context=[])
+    print(" ".join(w.text for w in result.words), result.warnings)
+
+folder = vm.fetch_model(id="phonon-31m-en", cache_dir="models", proxy=None, on_progress=None)
+info = next(m for m in vm.catalogue() if m.id == "phonon-31m-en")
+
+with vm.load_model(id=info.id, dir=folder, threads=4) as model:
+    speech = model.synthesize(text="Hello there.", language="en", voice=info.voices[0].id, seed=1)
+    play(speech.samples, speech.sample_rate)  # mono float32; numpy.asarray(speech.samples) works
+```
+
+`fetch_model` is the only call that uses the network. `load_model` reads a folder. `pcm` is a mono buffer of float32
+or int16: `array.array`, `memoryview` or a one-dimensional numpy array.
+
+## Live
+
+```python
+with model.listen(language="en", sample_rate=48000, context=[]) as session:
+    # In your audio callback: session.push(pcm). Call session.finish() at the end.
     for event in session:
         match event:
             case vm.Partial(words):
                 show_draft(words)
             case vm.Commit(words):
                 append_final(words)
-            case vm.ErrorEvent(code, message):
-                raise RuntimeError(f"{code}: {message}")
+            case vm.WarningEvent(code, message):
+                show_warning(code, message)
 ```
 
-## Speak
+Speaking is the same with `model.speak(language=..., voice=..., seed=...)`: push text, finish, and play each
+`vm.Audio` event. With asyncio, use `async for event in session`.
 
-```python
-voice_model = vm.load_model("phonon-31m-en")
+Leaving a loop neither cancels nor closes. To interrupt, call `session.cancel()` and open a new session. The `with`
+statement closes; an object collected without being closed is released with a `ResourceWarning` (Python hides these
+unless you run with `-W default` or `-X dev`).
 
-with voice_model.speak("en") as session:
-    session.push("Hello there. How are you?")
-    session.finish()
-    for event in session:
-        if isinstance(event, vm.Audio):
-            play(event.samples, event.sample_rate)  # mono float32; numpy.asarray(event.samples) works
-```
+## Errors and warnings
 
-With asyncio, use `async for event in session`. To interrupt, call `session.cancel()` and open a new session.
+Failures raise `vm.VocalMageError`, including from iteration when a session fails; `.code` is one of `would_block`,
+`invalid_argument`, `invalid_state`, `unsupported`, `model_error`, `network_error`, `internal`. `push` raises
+`would_block`, having taken nothing, when the input queue is full: read events, then push again.
+
+Warning codes are `clipped_input`, `dropped_speech`, `skipped_text`, `kept_original` and `download_restarted`. They
+arrive as `vm.WarningEvent` in sessions and in `.warnings` on one-call results; `fetch_model`, which returns only the
+folder, issues them through `warnings.warn`.
 
 ## Models and credits
 
 `vm.catalogue()` lists every model with its languages, voices, licence and credit text. Show the credits of the
-models and voices you ship. `load_model(id, dir=...)` loads from a folder of your own and never uses the network;
-without `dir` it downloads what is missing into `cache_dir`.
-
-## Errors
-
-Failures raise `vm.VocalMageError`; `.code` is one of `would_block`, `invalid_argument`, `invalid_state`,
-`unsupported`, `model_error`, `network_error`, `internal`. `push` raises `would_block`, having taken nothing, when the
-input queue is full: read events, then push again.
+models and voices you ship.
 
 ## Building from the repository
 
+The library is only loaded from inside the package folder, so copy it there (`.dylib` on macOS, `vocal_mage.dll` on
+Windows):
+
 ```
 cargo build --release -p vocal-mage-ffi
-export VOCAL_MAGE_LIB=$PWD/target/release/libvocal_mage.so   # .dylib on macOS, vocal_mage.dll on Windows
+cp target/release/libvocal_mage.so bindings/python/src/vocal_mage/
 pip install -e "bindings/python[test]"
-pytest bindings/python                                       # VOCAL_MAGE_MODELS=<folder> adds the model tests
-pip wheel --no-deps -w dist ./bindings/python                # bundles the library named by VOCAL_MAGE_LIB
+pytest bindings/python                 # VOCAL_MAGE_MODELS=<folder> adds the model tests
+```
+
+To build a wheel, name the library to bundle:
+
+```
+VOCAL_MAGE_LIB=$PWD/target/release/libvocal_mage.so pip wheel --no-deps -w dist ./bindings/python
 ```
 
 Build wheels only: an sdist cannot carry the library. On Linux, run `auditwheel repair` on the wheel to get the

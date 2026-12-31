@@ -9,7 +9,7 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
-        # An editable install reads the header from the repository and the library from VOCAL_MAGE_LIB.
+        # An editable install reads the header from the repository and the library copied into src/vocal_mage/.
         if version == "editable":
             return
         library = os.environ.get("VOCAL_MAGE_LIB")

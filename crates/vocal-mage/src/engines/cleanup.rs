@@ -6,7 +6,7 @@
 use super::Engine;
 use crate::catalogue::ModelInfo;
 use crate::task::{Input, InputKind, Step, Task};
-use crate::{CleanOptions, Error, ErrorCode, Event, Result};
+use crate::{CleanOptions, Error, ErrorCode, Event, Result, WarningCode};
 use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
 use candle_core::safetensors::BufferedSafetensors;
 use candle_core::{DType, Device, Tensor};
@@ -67,9 +67,11 @@ struct Cleanup {
     tokenizer: Tokenizer,
     im_start: u32,
     im_end: u32,
+    /// Its own threads, as many as the caller allows.
+    pool: rayon::ThreadPool,
 }
 
-pub(super) fn load(info: &'static ModelInfo, dir: &Path) -> Result<Arc<dyn Engine>> {
+pub(super) fn load(info: &'static ModelInfo, dir: &Path, threads: usize) -> Result<Arc<dyn Engine>> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| model_error(format!("{name}: {e}")));
     let config: serde_json::Value = serde_json::from_slice(&read("config.json")?).map_err(model_error)?;
     let mut tokenizer = Tokenizer::from_bytes(read("tokenizer.json")?).map_err(model_error)?;
@@ -78,7 +80,8 @@ pub(super) fn load(info: &'static ModelInfo, dir: &Path) -> Result<Arc<dyn Engin
     let special = |token| tokenizer.token_to_id(token).ok_or_else(|| model_error(format!("no {token} token")));
     let (im_start, im_end) = (special("<|im_start|>")?, special("<|im_end|>")?);
     let model = Mutex::new(Some(quantize(&config, read("model.safetensors")?)?));
-    Ok(Arc::new(Cleanup { info, model, tokenizer, im_start, im_end }))
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(model_error)?;
+    Ok(Arc::new(Cleanup { info, model, tokenizer, im_start, im_end, pool }))
 }
 
 /// Pack the weights to 8 bits and hand them over in the layout the quantized model reads.
@@ -128,7 +131,7 @@ impl Engine for Cleanup {
             let message = format!("{} cannot clean {:?}", self.info.name, options.language);
             return Err(Error::new(ErrorCode::Unsupported, message));
         }
-        Ok(Box::new(Clean { engine: self, pending: String::new(), finished: false, run: None }))
+        Ok(Box::new(Clean { engine: self, pending: String::new(), finished: false, kept: None, run: None }))
     }
 }
 
@@ -152,6 +155,8 @@ struct Clean {
     /// Pushed text no chunk has taken yet.
     pending: String,
     finished: bool,
+    /// The dictation itself, to follow the warning that it is not cleaned.
+    kept: Option<Event>,
     /// `None` between chunks.
     run: Option<Run>,
 }
@@ -176,11 +181,20 @@ fn chunk_end(text: &str, finished: bool) -> Option<usize> {
     }
 }
 
-/// The model's rewrite, unless trusting it could lose words: it never ended (runaway),
-/// said nothing, or altered something in double quotes. Then the dictation itself.
-fn accept<'a>(source: &'a str, cleaned: &'a str, ended: bool) -> &'a str {
+/// Lower-case words without the punctuation around them.
+fn plain_words(text: &str) -> impl Iterator<Item = String> {
+    text.split(|c: char| c.is_whitespace() || c == '-')
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|word| !word.is_empty())
+}
+
+/// The model's rewrite, unless it cannot be trusted: it never ended (runaway), said nothing, used a word nobody
+/// dictated (an answer, or its own instructions), or altered something in double quotes.
+fn trusted(source: &str, cleaned: &str, ended: bool) -> bool {
     let quotes_kept = source.split('"').skip(1).step_by(2).all(|quoted| cleaned.contains(quoted));
-    if ended && !cleaned.is_empty() && quotes_kept { cleaned } else { source }
+    let dictated: std::collections::HashSet<_> = plain_words(source).collect();
+    let nothing_new = plain_words(cleaned).all(|word| dictated.contains(&word));
+    ended && !cleaned.is_empty() && quotes_kept && nothing_new
 }
 
 /// A cancelled session hands the model back.
@@ -211,6 +225,9 @@ impl Task for Clean {
     }
 
     fn step(&mut self) -> Result<Step> {
+        if let Some(event) = self.kept.take() {
+            return Ok(Step::Event(event));
+        }
         let tokenizer = &self.engine.tokenizer;
         let Some(run) = &mut self.run else {
             let text = self.pending.trim_start();
@@ -250,7 +267,7 @@ impl Task for Clean {
         let end = run.ids.len().min(run.read + STEP_TOKENS);
         let logits = Tensor::new(&run.ids[run.read..end], &Device::Cpu)
             .and_then(|input| input.unsqueeze(0))
-            .and_then(|input| run.model.forward(&input, run.read))
+            .and_then(|input| self.engine.pool.install(|| run.model.forward(&input, run.read)))
             .map_err(model_error)?;
         run.read = end;
         if end < run.ids.len() {
@@ -264,9 +281,17 @@ impl Task for Clean {
             return Ok(Step::Working);
         }
         let cleaned = tokenizer.decode(&run.ids[run.prompt..], true).map_err(model_error)?;
-        let text = format!("{}{}", run.gap, accept(&run.source, cleaned.trim(), ended));
+        let cleaned = cleaned.trim();
+        let text = |kept: &str| Event::Text { text: format!("{}{kept}", run.gap) };
+        let event = if trusted(&run.source, cleaned, ended) {
+            text(cleaned)
+        } else {
+            self.kept = Some(text(&run.source));
+            let message = format!("the cleaned text was not trustworthy, so this is as dictated: {:?}", run.source);
+            Event::warning(WarningCode::KeptOriginal, message)
+        };
         *self.engine.model() = self.run.take().map(|run| run.model);
-        Ok(Step::Event(Event::Text { text }))
+        Ok(Step::Event(event))
     }
 }
 
@@ -300,11 +325,13 @@ mod tests {
             ("trusted", "um hi", "Hi.", true, "Hi."),
             ("runaway", "um hi", "Hi hi hi hi", false, "um hi"),
             ("empty", "um", "", true, "um"),
+            ("instructions echoed", "um", "Clean up dictated text.", true, "um"),
+            ("question answered", "what is two plus two", "Four.", true, "what is two plus two"),
             ("quote changed", "say \"um no\" uh now", "Say \"no\" now.", true, "say \"um no\" uh now"),
             ("quote kept", "say \"um no\" uh now", "Say \"um no\" now.", true, "Say \"um no\" now."),
         ];
         for (name, source, cleaned, ended, expected) in cases {
-            assert_eq!(accept(source, cleaned, ended), expected, "{name}");
+            assert_eq!(trusted(source, cleaned, ended), expected == cleaned, "{name}");
         }
     }
 
@@ -484,7 +511,7 @@ mod tests {
                 source: String::new(),
                 files: vec![],
             }));
-            load(info, &models.join("lane-cleanup/halo-qwen2.5-0.5b")).unwrap()
+            load(info, &models.join("lane-cleanup/halo-qwen2.5-0.5b"), 4).unwrap()
         }
 
         fn english() -> CleanOptions {
@@ -497,6 +524,7 @@ mod tests {
             loop {
                 match task.step().unwrap() {
                     Step::Event(Event::Text { text: piece }) => text += &piece,
+                    Step::Event(Event::Warning(_)) => {}
                     Step::Event(event) => panic!("unexpected {event:?}"),
                     Step::Working => {}
                     end => return (text, end),

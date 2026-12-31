@@ -1,8 +1,7 @@
 use crate::download::{CHUNK, FetchTask, TIMEOUT};
-use crate::{FetchOptions, cache_dir, fetch, model_dir};
+use crate::{FetchOptions, fetch, model_dir};
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
-use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,7 @@ use std::{env, fs, thread};
 use tempfile::TempDir;
 use vocal_mage::catalogue::File;
 use vocal_mage::task::{Input, Step, Task};
-use vocal_mage::{ErrorCode, Event, Result, Session};
+use vocal_mage::{ErrorCode, Event, Result, Session, WarningCode};
 
 /// How the local server answers.
 #[derive(Clone, Copy, PartialEq)]
@@ -107,31 +106,34 @@ fn row(path: &str, url: &str, served: &[u8], gzip: bool) -> File {
 
 /// Drive a task as a session would, to its end. Returns the progress reports.
 fn drive(task: &mut FetchTask) -> Result<Vec<(u64, u64)>> {
-    let mut reports = Vec::new();
+    let (reports, restarts) = drive_counting(task)?;
+    assert_eq!(restarts, 0);
+    Ok(reports)
+}
+
+/// Also counts the warnings that a download began again.
+fn drive_counting(task: &mut FetchTask) -> Result<(Vec<(u64, u64)>, usize)> {
+    let (mut reports, mut restarts) = (Vec::new(), 0);
     loop {
         match task.step()? {
             Step::Event(Event::Progress { done, total }) => reports.push((done, total)),
             Step::Working => {}
-            Step::Done => return Ok(reports),
+            Step::Event(Event::Warning(w)) if w.code == WarningCode::DownloadRestarted => restarts += 1,
+            Step::Done => return Ok((reports, restarts)),
             other => panic!("unexpected {other:?}"),
         }
     }
 }
 
-/// A task that reaches the local server directly, whatever proxy the environment names.
 fn task(dir: &Path, files: &[File]) -> FetchTask {
-    let direct = ureq::Agent::config_builder().proxy(None);
-    FetchTask::with_config(dir.to_path_buf(), files.to_vec(), direct).unwrap()
+    FetchTask::new(dir.to_path_buf(), files.to_vec(), None).unwrap()
 }
 
-/// Run [`child_process`] in a process of its own, with `proxy` as the only proxy in its environment.
-fn child(url: &str, dir: &Path, proxy: Option<&str>) -> Child {
+/// Run [`child_process`] in a process of its own. The proxy its environment names would refuse every connection.
+fn child(url: &str, dir: &Path) -> Child {
     let mut command = Command::new(env::current_exe().unwrap());
     command.args(["--exact", "tests::child_process"]).stdout(Stdio::null());
-    for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] {
-        command.env_remove(name).env_remove(name.to_ascii_lowercase());
-    }
-    command.envs(proxy.map(|proxy| ("ALL_PROXY", proxy)));
+    command.env("ALL_PROXY", "http://127.0.0.1:1").env_remove("NO_PROXY").env_remove("no_proxy");
     command.env("VOCAL_MAGE_TEST_URL", url).env("VOCAL_MAGE_TEST_DIR", dir).spawn().unwrap()
 }
 
@@ -167,6 +169,7 @@ fn downloads_verify_resume_and_fail_cleanly() {
         bad_hash: bool,
         expect: std::result::Result<&'static [&'static str], ErrorCode>,
         ranges: Vec<String>,
+        restarts: usize,
     }
     let base = |name| Row {
         name,
@@ -176,6 +179,7 @@ fn downloads_verify_resume_and_fail_cleanly() {
         bad_hash: false,
         expect: Ok(&[]),
         ranges: vec![String::new()],
+        restarts: 0,
     };
     let ok = |name| Row { expect: Ok(&[".lock", "voices/a.bin", "voices/a.bin.ok"]), ..base(name) };
     let resumed = |from: usize| vec![format!("bytes={from}-")];
@@ -186,14 +190,21 @@ fn downloads_verify_resume_and_fail_cleanly() {
         Row { partial: half, ranges: resumed(half), ..ok("resume") },
         Row { partial: gz_len / 2, gzip: true, ranges: resumed(gz_len / 2), ..ok("resume gzip") },
         Row { partial: data.len(), ranges: vec![], ..ok("whole partial needs no request") },
-        Row { partial: data.len() + 1, ..ok("oversized partial is dropped") },
+        Row { partial: data.len() + 1, restarts: 1, ..ok("oversized partial is dropped") },
         // The partial is longer than the first progress reports, and the whole answer is used as it is.
-        Row { serve: Serve::IgnoresRange, partial: long, ranges: resumed(long), ..ok("server ignores range") },
+        Row {
+            serve: Serve::IgnoresRange,
+            partial: long,
+            ranges: resumed(long),
+            restarts: 1,
+            ..ok("server ignores range")
+        },
         Row {
             serve: Serve::IgnoresRange,
             partial: long,
             gzip: true,
             ranges: resumed(long),
+            restarts: 1,
             ..ok("server ignores range, gzip")
         },
         Row { bad_hash: true, expect: Err(ErrorCode::Model), ..base("checksum mismatch") },
@@ -219,12 +230,13 @@ fn downloads_verify_resume_and_fail_cleanly() {
             fs::write(dir.path().join(format!("voices/a.bin.{}.part", &file.sha256[..8])), bytes).unwrap();
         }
         let started = Instant::now();
-        let got = drive(&mut task(dir.path(), &[file.clone()]));
+        let got = drive_counting(&mut task(dir.path(), &[file.clone()]));
         assert!(started.elapsed() < 2 * TIMEOUT, "{name}: {:?}", started.elapsed());
         assert_eq!(*server.ranges.lock().unwrap(), case.ranges, "{name}");
         match case.expect {
             Ok(files) => {
-                let reports = got.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (reports, restarts) = got.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(restarts, case.restarts, "{name}");
                 let total = file.size;
                 assert_eq!(reports.last(), Some(&(total, total)), "{name}");
                 assert!(reports.windows(2).all(|w| w[0].0 <= w[1].0), "{name}: {reports:?}");
@@ -348,7 +360,7 @@ fn child_process() {
         return;
     };
     let files = vec![row("a.bin", &url, &payload(), false)];
-    drive(&mut FetchTask::new(dir.into(), files).unwrap()).unwrap();
+    drive(&mut FetchTask::new(dir.into(), files, None).unwrap()).unwrap();
 }
 
 #[test]
@@ -356,7 +368,7 @@ fn two_processes_fetch_one_model_once() {
     let data = payload();
     let server = serve(data.clone(), Serve::Late);
     let dir = TempDir::new().unwrap();
-    for mut process in [child(&server.url, dir.path(), None), child(&server.url, dir.path(), None)] {
+    for mut process in [child(&server.url, dir.path()), child(&server.url, dir.path())] {
         assert!(process.wait().unwrap().success());
     }
     assert_eq!(server.ranges.lock().unwrap().len(), 1);
@@ -365,15 +377,17 @@ fn two_processes_fetch_one_model_once() {
 }
 
 #[test]
-fn a_proxy_from_the_environment_is_used() {
+fn only_the_proxy_the_caller_names_is_used() {
     let data = payload();
     let proxy = serve(data.clone(), Serve::Ranges);
     let dir = TempDir::new().unwrap();
     // The name never resolves, so only the proxy can answer for it.
-    let mut process = child("http://models.invalid/file", dir.path(), Some(&proxy.url));
-    assert!(process.wait().unwrap().success());
+    let files = vec![row("a.bin", "http://models.invalid/file", &data, false)];
+    drive(&mut FetchTask::new(dir.path().into(), files.clone(), Some(&proxy.url)).unwrap()).unwrap();
     assert_eq!(proxy.ranges.lock().unwrap().len(), 1);
     assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data);
+    let error = FetchTask::new(dir.path().into(), files, Some("not a proxy")).err().unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
 }
 
 #[test]
@@ -399,36 +413,16 @@ fn paths_that_leave_the_folder_are_refused() {
     ];
     for (name, path, allowed) in rows {
         let file = row(path, "http://unused", b"", false);
-        assert_eq!(FetchTask::new(PathBuf::from("."), vec![file]).is_ok(), allowed, "{name}");
+        assert_eq!(FetchTask::new(PathBuf::from("."), vec![file], None).is_ok(), allowed, "{name}");
     }
 }
 
 #[test]
 fn options_name_one_folder_per_known_model() {
-    let options = |model: &str| FetchOptions { model: model.into(), cache_dir: Some("/cache".into()) };
+    let options = |model: &str| FetchOptions { model: model.into(), cache_dir: "/cache".into(), proxy: None };
     assert_eq!(model_dir(&options("tinylid")).unwrap(), Path::new("/cache/tinylid"));
     assert_eq!(model_dir(&options("../x")).unwrap_err().code, ErrorCode::InvalidArgument);
     assert_eq!(fetch(&options("no-such-model")).err().unwrap().code, ErrorCode::InvalidArgument);
-}
-
-#[test]
-fn the_cache_folder_follows_the_system() {
-    type Vars = &'static [(&'static str, &'static str)];
-    let rows: [(&str, &str, Vars, Option<&str>); 9] = [
-        ("override wins", "linux", &[("VOCAL_MAGE_CACHE", "/m"), ("HOME", "/h")], Some("/m")),
-        ("xdg", "linux", &[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")], Some("/x/vocal-mage/models")),
-        ("home", "linux", &[("HOME", "/h")], Some("/h/.cache/vocal-mage/models")),
-        ("empty xdg", "linux", &[("XDG_CACHE_HOME", ""), ("HOME", "/h")], Some("/h/.cache/vocal-mage/models")),
-        ("relative xdg", "freebsd", &[("XDG_CACHE_HOME", "x"), ("HOME", "/h")], Some("/h/.cache/vocal-mage/models")),
-        ("mac", "macos", &[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")], Some("/h/Library/Caches/vocal-mage/models")),
-        ("windows", "windows", &[("LOCALAPPDATA", "/l"), ("HOME", "/h")], Some("/l/vocal-mage/models")),
-        ("windows without it", "windows", &[("HOME", "/h")], None),
-        ("nothing set", "linux", &[], None),
-    ];
-    for (name, os, vars, expected) in rows {
-        let got = cache_dir(os, |key| vars.iter().find(|v| v.0 == key).map(|v| OsString::from(v.1)));
-        assert_eq!(got.ok(), expected.map(PathBuf::from), "{name}");
-    }
 }
 
 #[test]
@@ -450,7 +444,7 @@ fn network_fetches_the_language_detector() {
     let temp = TempDir::new().unwrap();
     let dir = std::env::var_os("VOCAL_MAGE_KEEP").map_or_else(|| temp.path().to_path_buf(), PathBuf::from);
     let info = vocal_mage::catalogue::find("tinylid").unwrap();
-    let reports = drive(&mut FetchTask::new(dir.clone(), info.files.clone()).unwrap()).unwrap();
+    let reports = drive(&mut FetchTask::new(dir.clone(), info.files.clone(), None).unwrap()).unwrap();
     let total = info.files.iter().map(|f| f.size).sum();
     assert_eq!(reports.last(), Some(&(total, total)));
     assert!(fs::read(dir.join("tinylid.bin")).unwrap().starts_with(b"TLID"));

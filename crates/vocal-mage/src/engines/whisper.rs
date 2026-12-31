@@ -9,7 +9,7 @@ use super::Engine;
 use crate::audio::Resampler;
 use crate::task::{Input, InputKind, Step, Task};
 use crate::vad::{Detector, Turn};
-use crate::{Error, ErrorCode, Event, ListenOptions, Result, Word};
+use crate::{Error, ErrorCode, Event, ListenOptions, Result, WarningCode, Word};
 use candle_core::{D, DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{Config, audio, model};
@@ -62,6 +62,8 @@ struct Ids {
 }
 
 struct Whisper {
+    /// Its own threads, as many as the caller allows.
+    pool: rayon::ThreadPool,
     /// Cloned by each session: the weights are shared, the attention cache is not.
     model: model::Whisper,
     tokenizer: Tokenizer,
@@ -70,7 +72,7 @@ struct Whisper {
     ids: Ids,
 }
 
-pub(super) fn load(dir: &Path) -> Result<Arc<dyn Engine>> {
+pub(super) fn load(dir: &Path, threads: usize) -> Result<Arc<dyn Engine>> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| broken(format!("{name}: {e}")));
     let config: Config = serde_json::from_slice(&read("config.json")?).map_err(broken)?;
     let tokenizer = Tokenizer::from_bytes(read("tokenizer.json")?).map_err(broken)?;
@@ -94,7 +96,8 @@ pub(super) fn load(dir: &Path) -> Result<Arc<dyn Engine>> {
         suppress,
     };
     let filters = mel_filters(config.num_mel_bins);
-    Ok(Arc::new(Whisper { model, tokenizer, vad: Arc::new(vad), filters, ids }))
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(broken)?;
+    Ok(Arc::new(Whisper { model, tokenizer, vad: Arc::new(vad), filters, ids, pool }))
 }
 
 impl Engine for Whisper {
@@ -224,6 +227,13 @@ impl Listener {
         self.base = self.base.max(keep);
     }
 
+    fn warn(&mut self, utterance: &Utterance, why: &str) {
+        let seconds = |samples: usize| samples as f32 / RATE as f32;
+        let (start, end) = (seconds(utterance.start), seconds(utterance.start + utterance.samples.len()));
+        let message = format!("speech from {start:.1} s to {end:.1} s: {why}");
+        self.events.push_back(Event::warning(WarningCode::DroppedSpeech, message));
+    }
+
     /// One short piece of decoding; the encoder is the longest.
     fn decode_some(&mut self) -> candle_core::Result<()> {
         let config = &self.model.config;
@@ -278,7 +288,8 @@ impl Listener {
         pass: Pass,
         seed: u64,
     ) -> candle_core::Result<Decode> {
-        let Whisper { tokenizer, ids, .. } = &*self.engine;
+        let engine = self.engine.clone();
+        let Whisper { tokenizer, ids, .. } = &*engine;
         let decode = |tokens: &[u32]| tokenizer.decode(tokens, true).map_err(candle_core::Error::msg);
         let text: Vec<u32> = pass.tokens.iter().copied().filter(|&t| t < ids.eot).collect();
         let text = decode(&text)?;
@@ -290,8 +301,11 @@ impl Listener {
                 let pass = Pass { attempt: pass.attempt + 1, ..Pass::default() };
                 return Ok(Decode::Sample { utterance, features, pass, seed });
             }
-            Verdict::Drop => {}
+            Verdict::Drop => self.warn(&utterance, "no trustworthy transcript, so it is left out"),
             Verdict::Keep => {
+                if pass.tokens.len() == MAX_TOKENS {
+                    self.warn(&utterance, "more words than the model can write; the last ones are missing");
+                }
                 let offset = utterance.start as f32 / RATE as f32;
                 let duration = utterance.samples.len() as f32 / RATE as f32;
                 for (start, end, tokens) in segments(&pass.tokens, ids.timestamp, duration) {
@@ -349,7 +363,8 @@ impl Task for Listener {
         if self.fed < self.end() {
             self.detect();
         } else if !matches!(self.decode, Decode::Idle) || !self.waiting.is_empty() {
-            self.decode_some().map_err(broken)?;
+            let engine = self.engine.clone();
+            engine.pool.install(|| self.decode_some()).map_err(broken)?;
         } else if !self.finished {
             return Ok(Step::Idle);
         } else if self.speaking.is_some() {
@@ -645,7 +660,7 @@ mod tests {
 
         fn engine() -> Arc<dyn Engine> {
             static ENGINE: OnceLock<Arc<dyn Engine>> = OnceLock::new();
-            ENGINE.get_or_init(|| load(&models_dir().join("whisper-base")).unwrap()).clone()
+            ENGINE.get_or_init(|| load(&models_dir().join("whisper-base"), 4).unwrap()).clone()
         }
 
         fn listen(language: &str) -> Result<Box<dyn Task>> {
@@ -846,7 +861,7 @@ mod tests {
             task.finish().unwrap();
             assert_eq!(task.push(Input::Audio(vec![0.0])).unwrap_err().code, ErrorCode::InvalidState);
             assert_eq!(task.step().unwrap(), Step::Done);
-            let missing = load(Path::new("no-such-folder")).err().map(|e| e.code);
+            let missing = load(Path::new("no-such-folder"), 1).err().map(|e| e.code);
             assert_eq!(missing, Some(ErrorCode::Model));
         }
 

@@ -47,8 +47,11 @@ jobs:
           tool: just,nextest
       - run: just test
 
-  wasm:
+  web:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: bindings/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +59,16 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           args: --target wasm32-unknown-unknown
-      - run: cargo check -p vocal-mage --no-default-features --features tinyasr --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: wasm-pack
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium firefox
+      - run: npm test
 
   licenses:
     runs-on: ubuntu-24.04
@@ -97,24 +109,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: npm install
-      - run: npm run build --if-present
-      - run: npm test
-
-  bun:
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: bindings/node
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - run: bun install
-      - run: bun run --if-present build
-      - run: bun test
+      - run: cargo build --release -p vocal-mage-ffi
+      - run: npm install --ignore-scripts
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:bun
 
   python:
     runs-on: ubuntu-24.04
@@ -128,6 +128,8 @@ jobs:
           python-version: "3.12"
       - run: cargo build --release -p vocal-mage-ffi
       - run: python -m pip install ./bindings/python pytest
+        env:
+          VOCAL_MAGE_LIB: ${{ github.workspace }}/target/release/libvocal_mage.so
       - run: python -m pytest bindings/python
 
   go:
@@ -142,6 +144,8 @@ jobs:
           go-version-file: bindings/go/go.mod
           cache: false
       - run: cargo build --release -p vocal-mage-ffi
+      - name: The module's copy of the header is the header
+        run: cmp crates/vocal-mage-ffi/include/vocal_mage.h bindings/go/vocal_mage.h
       - working-directory: bindings/go
         run: |
           export CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/release"
@@ -149,18 +153,21 @@ jobs:
           go test ./...
 
   abi:
-    # The first push of a branch has no earlier header to compare with.
-    if: github.event.before != '0000000000000000000000000000000000000000'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Compare the C header with the previous one
+      # A release freezes the ABI; before the first one there is nothing to keep to.
+      - name: Compare the C header with the latest release
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEADER: crates/vocal-mage-ffi/include/vocal_mage.h
         run: |
-          git show "$BASE:$HEADER" > "$RUNNER_TEMP/old.h"
+          release="$(git tag --list 'v*' --sort=-version:refname | head -n 1)"
+          if [ -z "$release" ]; then
+            echo "::notice::No release yet, so the ABI is not frozen and was not compared."
+            exit 0
+          fi
+          git show "$release:$HEADER" > "$RUNNER_TEMP/old.h"
           python3 .github/abi_check.py "$RUNNER_TEMP/old.h" "$HEADER"

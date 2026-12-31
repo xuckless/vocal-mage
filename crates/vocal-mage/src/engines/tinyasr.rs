@@ -1,32 +1,19 @@
 //! Live listening with TinyASR. The model folder holds `model.tzf` and `silero_vad.onnx`.
 
-use super::Engine;
+use super::{Engine, Files};
 use crate::audio::Resampler;
 use crate::task::{Input, InputKind, Step, Task};
 use crate::vad::{Detector, Turn};
 use crate::{Error, ErrorCode, Event, ListenOptions, Result, Word};
 use std::collections::VecDeque;
 use std::fmt::Display;
-use std::path::Path;
 use std::sync::Arc;
 
 /// One TinyASR frame (40 ms at 16 kHz): what one step hears, so that cancelling takes effect soon.
 const FRAME: usize = 640;
-/// Beyond the four cores of the hardware floor a live stream gains nothing: see [`threads`].
-const MAX_THREADS: usize = 4;
-
-/// Threads for one model's passes, shared by its sessions.
-pub(super) fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS))
-}
-
-/// The model in `dir` cannot be used.
-pub(super) fn broken(dir: &Path, why: impl Display) -> Error {
-    Error::new(ErrorCode::Model, format!("{}: {why}", dir.display()))
-}
-
-pub(super) fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
-    std::fs::read(dir.join(name)).map_err(|e| broken(dir, format!("{name}: {e}")))
+/// The model's files cannot be used.
+pub(super) fn broken(why: impl Display) -> Error {
+    Error::new(ErrorCode::Model, format!("damaged model: {why}"))
 }
 
 struct TinyAsr {
@@ -34,25 +21,31 @@ struct TinyAsr {
     vad: Arc<tinyasr::Vad>,
 }
 
-pub(super) fn load(dir: &Path) -> Result<Arc<dyn Engine>> {
-    let mut models =
-        tinyasr::Models::load_file(dir.join("model.tzf"), dir.join("silero_vad.onnx")).map_err(|e| broken(dir, e))?;
-    models.set_threads(threads());
-    let vad = tinyasr::Vad::from_onnx(&read(dir, "silero_vad.onnx")?).map_err(|e| broken(dir, e))?;
+pub(super) fn load(files: &Files, threads: usize) -> Result<Arc<dyn Engine>> {
+    let vad = files.read("silero_vad.onnx")?;
+    let mut models = match files {
+        // Streams the weights instead of holding the whole file.
+        Files::Folder(dir) => tinyasr::Models::load_file(dir.join("model.tzf"), dir.join("silero_vad.onnx")),
+        Files::Memory(_) => tinyasr::Models::load(tinyasr::Files { asr: &files.read("model.tzf")?, vad: &vad }),
+    }
+    .map_err(broken)?;
+    models.set_threads(threads);
+    let vad = tinyasr::Vad::from_onnx(&vad).map_err(broken)?;
     Ok(Arc::new(TinyAsr { models: Arc::new(models), vad: Arc::new(vad) }))
 }
 
 impl Engine for TinyAsr {
     fn listen(self: Arc<Self>, options: &ListenOptions) -> Result<Box<dyn Task>> {
         let resampler = Resampler::new(options.sample_rate)?;
-        // The default options time re-decodes with the system's monotonic clock (none on wasm, where they are
-        // estimated from the audio instead).
-        let mut session = tinyasr::Session::shared(self.models.clone(), &options.language, Default::default())
-            .map_err(|_| {
-                let choices = self.models.langs().join(", ");
-                let message = format!("this model cannot hear {:?}; it has: {choices}", options.language);
-                Error::new(ErrorCode::InvalidArgument, message)
-            })?;
+        // TinyASR itself would take "uz" for "uz-Latn".
+        if !self.models.langs().contains(&options.language.as_str()) {
+            let choices = self.models.langs().join(", ");
+            let message = format!("this model cannot hear {:?}; it has: {choices}", options.language);
+            return Err(Error::new(ErrorCode::InvalidArgument, message));
+        }
+        // No clock: re-decodes are spaced by the audio alone, so the same audio always gives the same words.
+        let timing = tinyasr::Options { clock: None, ..Default::default() };
+        let mut session = tinyasr::Session::shared(self.models.clone(), &options.language, timing).map_err(broken)?;
         let phrases: Vec<&str> = options.context.iter().map(String::as_str).collect();
         session.set_context_phrases(&phrases, tinyasr::DEFAULT_CONTEXT_SCORE);
         Ok(Box::new(Listen {
@@ -96,8 +89,7 @@ fn event(event: tinyasr::Event) -> Option<Event> {
         tinyasr::Event::Eou { at, p } => (p > 0.5).then_some(Event::EndOfTurn { time: at, probability: Some(p) }),
         // The speaker stopped without sounding finished: the turn is still over.
         tinyasr::Event::Silence { at } => Some(Event::EndOfTurn { time: at, probability: None }),
-        // Only the paragraph model sends this, and it is not loaded.
-        tinyasr::Event::Replace(_) => None,
+        tinyasr::Event::Replace(_) => unreachable!("only the paragraph model sends this, and it is not loaded"),
     }
 }
 
@@ -295,7 +287,7 @@ mod tests {
     #[test]
     fn hears_every_tested_language() {
         for model in [EN, FR, NL] {
-            let engine = load(&model_dir(model)).unwrap();
+            let engine = load(&Files::Folder(model_dir(model)), 4).unwrap();
             for (_, language, reference) in SENTENCES.iter().filter(|(m, ..)| *m == model) {
                 for rate in [16_000, 48_000] {
                     let mut pcm = clip(language, rate);
@@ -355,7 +347,7 @@ mod tests {
         // (model, language, term)
         let rows = [(FR, "de", "binnen"), (NL, "nl", "maaltijden")];
         for (model, language, term) in rows {
-            let engine = load(&model_dir(model)).unwrap();
+            let engine = load(&Files::Folder(model_dir(model)), 4).unwrap();
             let pcm = clip(language, 16_000);
             for (context, favoured) in [(&[][..], false), (&[term][..], true)] {
                 let text = hear(&engine, &options(language, 16_000, context), &pcm).text();
@@ -366,14 +358,14 @@ mod tests {
 
     #[test]
     fn silence_says_nothing() {
-        let engine = load(&model_dir(EN)).unwrap();
+        let engine = load(&Files::Folder(model_dir(EN)), 4).unwrap();
         let heard = hear(&engine, &options("en", 16_000, &[]), &[0.0; 16_000 * 5]);
         assert_eq!(heard.events, []);
     }
 
     #[test]
     fn a_turn_ends_even_when_the_speaker_sounds_unfinished() {
-        let engine = load(&model_dir(EN)).unwrap();
+        let engine = load(&Files::Folder(model_dir(EN)), 4).unwrap();
         // The first three seconds stop mid-sentence.
         let mut pcm = clip("en", 16_000);
         pcm.truncate(16_000 * 3);
@@ -385,7 +377,7 @@ mod tests {
 
     #[test]
     fn speech_start_comes_once_and_before_the_words() {
-        let engine = load(&model_dir(EN)).unwrap();
+        let engine = load(&Files::Folder(model_dir(EN)), 4).unwrap();
         let mut pcm = vec![0.0; 16_000];
         pcm.extend(clip("en", 16_000));
         let heard = hear(&engine, &options("en", 16_000, &[]), &pcm);
@@ -402,7 +394,7 @@ mod tests {
 
     #[test]
     fn rejects_what_it_cannot_do() {
-        let engine = load(&model_dir(EN)).unwrap();
+        let engine = load(&Files::Folder(model_dir(EN)), 4).unwrap();
         let rows = [
             ("unknown language", "de", 16_000),
             ("no language", "", 16_000),
@@ -426,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_folder_without_the_model_is_a_model_error() {
-        let error = load(&model_dir("absent")).err().unwrap();
+        let error = load(&Files::Folder(model_dir("absent")), 4).err().unwrap();
         assert_eq!(error.code, ErrorCode::Model, "{error}");
     }
 }

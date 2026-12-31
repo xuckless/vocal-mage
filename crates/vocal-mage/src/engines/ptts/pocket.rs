@@ -10,7 +10,6 @@
 use super::{Result, State, failed};
 use ptts::transformer::{LayerAttentionState, StreamingMHAState, StreamingTransformerState};
 use ptts::tts_model::TTSConfig;
-use std::path::Path;
 use xn::{CpuDevice, TypedTensor};
 
 /// One config for every language: their yaml files differ only in weights and text rules. `transformer_context` and
@@ -53,13 +52,13 @@ pub(super) const LANGUAGES: &[(&str, Rewrites)] = &[
 
 /// Reads a `voices/<id>.safetensors`: per layer, `cache` `[2 (key, value), 1, time, heads, width]` and the number of
 /// positions filled, `offset`.
-pub(super) fn load_voice(config: &TTSConfig, path: &Path) -> Result<State> {
-    let tensors = xn::safetensors::load_from_file(path, &CpuDevice).map_err(failed)?;
+pub(super) fn load_voice(config: &TTSConfig, file: &[u8]) -> Result<State> {
+    let tensors = xn::safetensors::load_from_buffer(file, &CpuDevice).map_err(failed)?;
     let flow = &config.flow_lm;
     let (heads, width) = (flow.num_heads, flow.d_model / flow.num_heads);
     let layers = (0..flow.num_layers).map(|layer| {
         let module = format!("transformer.layers.{layer}.self_attn");
-        let wrong = || failed(format!("{}: {module} is not a voice state of this model", path.display()));
+        let wrong = || failed(format!("{module} is not a voice state of this model"));
         let Some(TypedTensor::F32(cache)) = tensors.get(&format!("{module}/cache")) else { return Err(wrong()) };
         let &[2, 1, capacity, h, w] = cache.dims() else { return Err(wrong()) };
         let used = match tensors.get(&format!("{module}/offset")) {

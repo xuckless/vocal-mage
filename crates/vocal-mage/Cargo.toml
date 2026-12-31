@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["tinyasr", "ptts", "whisper", "cleanup"]
+default = ["tinyasr", "ptts", "whisper"]
 tinyasr = ["dep:tinyasr"]
 ptts = ["dep:ptts", "dep:xn", "dep:getrandom"]
 # Whisper has no voice detector of its own and borrows TinyASR's.
@@ -18,8 +18,10 @@ whisper = [
     "dep:candle-transformers",
     "dep:tokenizers",
     "dep:miniz_oxide",
+    "dep:rayon",
 ]
-cleanup = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+# Unfinished, for v1.2: see ROADMAP. No catalogue model uses it yet.
+cleanup = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers", "dep:rayon"]
 # Tests that run real models from VOCAL_MAGE_MODELS, else the workspace's models folder.
 model-tests = []
 
@@ -34,6 +36,7 @@ candle-core = { version = "0.11.1", optional = true }
 candle-nn = { version = "0.11.1", optional = true }
 candle-transformers = { version = "0.11.1", optional = true }
 tokenizers = { version = "0.23.1", optional = true, default-features = false, features = ["fancy-regex"] }
+rayon = { version = "1", optional = true }
 miniz_oxide = { version = "0.8", optional = true }
 
 # ptts draws random numbers; in a browser they come from JavaScript.

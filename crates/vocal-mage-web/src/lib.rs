@@ -3,7 +3,7 @@
 use js_sys::{Array, Float32Array, Object, Reflect};
 use std::collections::HashMap;
 use vocal_mage::task::{Input, Step, Task};
-use vocal_mage::{Error, ErrorCode, Event, ListenOptions, Model, SpeakOptions, Word};
+use vocal_mage::{Error, ErrorCode, Event, ListenOptions, Model, SpeakOptions, Warning, WarningCode, Word};
 use wasm_bindgen::prelude::*;
 
 fn object<const N: usize>(fields: [(&str, JsValue); N]) -> JsValue {
@@ -35,12 +35,7 @@ fn words(words: Vec<Word>) -> JsValue {
     words
         .into_iter()
         .map(|w| {
-            object([
-                ("text", w.text.into()),
-                ("start", w.start.into()),
-                ("end", w.end.into()),
-                ("join", w.join.into()),
-            ])
+            object([("text", w.text.into()), ("start", w.start.into()), ("end", w.end.into()), ("join", w.join.into())])
         })
         .collect::<Array>()
         .into()
@@ -69,8 +64,8 @@ pub struct Engine(Model);
 #[wasm_bindgen]
 impl Engine {
     #[wasm_bindgen(constructor)]
-    pub fn new(id: &str, files: Files) -> Result<Engine, JsValue> {
-        Model::from_files(id, files.0).map(Engine).map_err(thrown)
+    pub fn new(id: &str, files: Files, threads: usize) -> Result<Engine, JsValue> {
+        Model::from_files(id, files.0, threads).map(Engine).map_err(thrown)
     }
 
     pub fn listen(&self, language: String, sample_rate: u32, context: Vec<String>) -> Result<Session, JsValue> {
@@ -78,8 +73,10 @@ impl Engine {
         self.0.listen_task(&options).map(Session).map_err(thrown)
     }
 
-    pub fn speak(&self, language: String, voice: Option<String>) -> Result<Session, JsValue> {
-        self.0.speak_task(&SpeakOptions { language, voice }).map(Session).map_err(thrown)
+    /// `seed` arrives as a JavaScript number; the page has checked that it is a safe integer of 0 or more.
+    pub fn speak(&self, language: String, voice: String, seed: f64) -> Result<Session, JsValue> {
+        let options = SpeakOptions { language, voice, seed: seed as u64 };
+        self.0.speak_task(&options).map(Session).map_err(thrown)
     }
 
     /// `{ language, probability }`, or null when nobody speaks.
@@ -134,6 +131,16 @@ impl Session {
                 ("sampleRate", sample_rate.into()),
             ]),
             Event::Done => object([("type", "done".into())]),
+            Event::Warning(Warning { code, message }) => {
+                let code = match code {
+                    WarningCode::ClippedInput => "clipped_input",
+                    WarningCode::DroppedSpeech => "dropped_speech",
+                    WarningCode::SkippedText => "skipped_text",
+                    WarningCode::KeptOriginal => "kept_original",
+                    WarningCode::DownloadRestarted => "download_restarted",
+                };
+                object([("type", "warning".into()), ("code", code.into()), ("message", message.into())])
+            }
             other => {
                 let message = format!("unexpected event {other:?}");
                 return Err(thrown(Error::new(ErrorCode::Internal, message)));

@@ -12,9 +12,22 @@ export interface VocalMageError extends Error {
   code: ErrorCode;
 }
 
+export type WarningCode =
+  | 'clipped_input'
+  | 'dropped_speech'
+  | 'skipped_text'
+  | 'kept_original'
+  | 'download_restarted';
+
+/** Something short of failure that changed the result. */
+export interface Warning {
+  code: WarningCode;
+  message: string;
+}
+
 export interface Word {
   text: string;
-  /** Seconds from the start of the session. */
+  /** Seconds from the start of the audio. */
   start: number;
   end: number;
   /** Written without a space before it. */
@@ -30,9 +43,9 @@ export type Event =
   | { type: 'audio'; samples: Float32Array; sampleRate: number }
   | { type: 'text'; text: string }
   | { type: 'progress'; bytesDone: number; bytesTotal: number }
+  | ({ type: 'warning' } & Warning)
   | { type: 'done' }
-  | { type: 'cancelled' }
-  | { type: 'error'; code: ErrorCode; message: string };
+  | { type: 'cancelled' };
 
 export interface Voice {
   id: string;
@@ -57,40 +70,84 @@ export interface ModelInfo {
   downloadSize: number;
 }
 
+// Every option below is required. A missing, unknown or wrongly typed one is `invalid_argument`.
+
+export interface FetchOptions {
+  id: string;
+  /** Holds one folder per model. */
+  cacheDir: string;
+  /** `"http://host:port"`, or `null` to connect directly. The environment is not consulted. */
+  proxy: string | null;
+  /** Throwing from it cancels the download. */
+  onProgress: ((progress: { bytesDone: number; bytesTotal: number }) => void) | null;
+}
+
+export interface LoadOptions {
+  id: string;
+  /** The folder holding the model's files. */
+  dir: string;
+  /** How many threads its work may use at once; 1 or more. */
+  threads: number;
+}
+
+export interface ListenOptions {
+  language: string;
+  /** Of the audio you give. */
+  sampleRate: number;
+  /** Names and terms to favour; `[]` for none. */
+  context: string[];
+}
+
+export interface SpeakOptions {
+  language: string;
+  voice: string;
+  seed: number | bigint;
+}
+
+export interface CleanOptions {
+  language: string;
+}
+
+export interface DetectOptions {
+  sampleRate: number;
+  /** `[]` for any. */
+  allowed: string[];
+}
+
 export interface Session extends AsyncIterable<Event> {
   /** Audio for a listening session, text for speaking or cleaning. Throws `would_block` when the queue is full. */
   push(data: Float32Array | Int16Array | string): void;
   finish(): void;
   cancel(): void;
-  /** Cancels and releases. A pending or later read ends the iteration. */
+  /** Cancels and releases. A pending or later read throws `invalid_state`. */
   close(): void;
   [Symbol.dispose](): void;
-  /** Ends after `done`, `cancelled` or `error`. Leaving the loop early cancels. */
+  /** Ends after `done` or `cancelled`; a failed session throws. Leaving the loop neither cancels nor closes. */
   [Symbol.asyncIterator](): AsyncGenerator<Event, void, undefined>;
 }
 
 export interface Model {
-  listen(options: { language: string; sampleRate: number; context?: string[] }): Session;
-  speak(options: { language: string; voice?: string }): Session;
-  clean(options: { language: string }): Session;
+  listen(options: ListenOptions): Session;
+  speak(options: SpeakOptions): Session;
+  clean(options: CleanOptions): Session;
+  transcribe(pcm: Float32Array | Int16Array, options: ListenOptions): Promise<{ words: Word[]; warnings: Warning[] }>;
+  synthesize(
+    text: string,
+    options: SpeakOptions,
+  ): Promise<{ samples: Float32Array; sampleRate: number; warnings: Warning[] }>;
   /** `null` when nobody speaks. */
   detectLanguage(
     pcm: Float32Array | Int16Array,
-    options: { sampleRate: number; allowed?: string[] },
+    options: DetectOptions,
   ): Promise<{ language: string; probability: number } | null>;
   /** Sessions already open keep working. */
   close(): void;
   [Symbol.dispose](): void;
 }
 
-export interface LoadOptions {
-  /** The folder holding the model's files. Without it they are downloaded. */
-  dir?: string;
-  cacheDir?: string;
-  onProgress?: (progress: { bytesDone: number; bytesTotal: number }) => void;
-  signal?: AbortSignal;
-}
-
 export const abiVersion: number;
 export function catalogue(): ModelInfo[];
-export function loadModel(id: string, options?: LoadOptions): Promise<Model>;
+/** Downloads what is missing and returns the model's folder. Its warnings go to `process.emitWarning`. */
+export function fetchModel(options: FetchOptions): Promise<string>;
+/** Reads a folder; never downloads. */
+export function loadModel(options: LoadOptions): Promise<Model>;

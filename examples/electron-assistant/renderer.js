@@ -17,6 +17,13 @@ function enter(next) {
   [$("toggle").textContent, $("toggle").disabled] = BUTTON[next];
 }
 
+// Warnings and errors pile up, so that none hides another.
+function notice(message) {
+  const item = document.createElement("li");
+  item.textContent = message;
+  $("notices").append(item);
+}
+
 function silence() {
   output?.close();
   output = undefined;
@@ -31,7 +38,8 @@ function release() {
 }
 
 function fail(error) {
-  $("status").textContent = error.message ?? String(error);
+  notice(`Error: ${error.message ?? error}`);
+  $("status").textContent = "";
   release();
   enter("idle");
 }
@@ -49,7 +57,9 @@ function play({ samples, sampleRate }) {
 }
 
 const ON_EVENT = {
-  progress: ({ done, total }) => ($("status").textContent = `Downloading ${Math.floor((100 * done) / total)}%`),
+  progress: ({ id, bytesDone, bytesTotal }) =>
+    ($("status").textContent = `Downloading ${id}: ${Math.floor((100 * bytesDone) / bytesTotal)}%`),
+  loading: ({ id }) => ($("status").textContent = `Loading ${id}`),
   partial: ({ text }) => ($("draft").textContent = text),
   commit: ({ text }) => {
     $("final").textContent += text;
@@ -58,12 +68,14 @@ const ON_EVENT = {
   reply: ({ text }) => ($("reply").textContent = text),
   audio: play,
   silence,
+  warning: ({ message }) => notice(`Warning: ${message}`),
   error: fail,
 };
 
 async function start() {
   enter("starting");
   $("status").textContent = "";
+  $("notices").replaceChildren();
   try {
     // Echo cancellation keeps the assistant from hearing, and interrupting, itself.
     stream = await navigator.mediaDevices.getUserMedia({

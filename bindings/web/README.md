@@ -5,42 +5,61 @@ server. Listening and language detection use TinyASR, speaking uses Phonon 31M (
 
 ## Quickstart
 
+Fetching and loading are separate calls. Every option is required, and an unknown one is an error.
+
 ```js
-import { loadModel } from 'vocal-mage-web';
+import { fetchModel, loadModel } from 'vocal-mage-web';
 
-const stt = await loadModel('tinyasr-en-es-it-pt', {
+const fetched = await fetchModel({
+  id: 'tinyasr-en-es-it-pt',
+  cacheName: 'my-app-models',
+  baseUrl: null, // upstream
   onProgress: ({ done, total }) => console.log(done / total),
+  signal: null,
 });
-const session = stt.listen({ language: 'en', sampleRate: audioContext.sampleRate });
+const stt = await loadModel({ ...fetched, threads: 1 }); // reads the cache only; 1 is the only count in a browser
 
+const { words, warnings } = await stt.transcribe(pcm, { language: 'en', sampleRate: 16000, context: [] });
+```
+
+```js
+const fetchedVoice = await fetchModel({
+  id: 'phonon-31m-en', cacheName: 'my-app-models', baseUrl: null, onProgress: null, signal: null,
+});
+const tts = await loadModel({ ...fetchedVoice, threads: 1 });
+const voice = tts.info.voices[0].id;
+const { samples, sampleRate, warnings } = await tts.synthesize('Hello there.', { language: 'en', voice, seed: 1 });
+```
+
+Sessions are for live use:
+
+```js
+const session = stt.listen({ language: 'en', sampleRate: audioContext.sampleRate, context: [] });
 microphone.onmessage = ({ data }) => session.push(data); // Float32Array or Int16Array, mono
 
 for await (const event of session) {
   if (event.type === 'partial') showDraft(event.words);
   if (event.type === 'commit') appendFinal(event.words);
+  if (event.type === 'warning') report(event.code, event.message);
 }
+session.close();
 ```
 
-```js
-const tts = await loadModel('phonon-31m-en');
-const reply = tts.speak({ language: 'en' });
-reply.push('Hello there. How are you?');
-reply.finish();
-for await (const event of reply) {
-  if (event.type === 'audio') play(event.samples, event.sampleRate);
-}
-```
-
-- **Interrupting:** on `speechStart`, call `reply.cancel()`, drop the audio you have queued, and open a new session for
+- **Errors throw.** A session that fails makes the iterator throw a `VocalMageError` with a `code`.
+- **You end things.** Leaving a loop does not cancel or close. Call `cancel()` or `close()`; an object collected
+  without `close()` is released with a `console.warn`.
+- **Interrupting:** on `speechStart`, call `reply.close()`, drop the audio you have queued, and open a new session for
   the next reply. The model stays loaded.
 - **Microphone and playback** belong to the page. Ask `getUserMedia` for `echoCancellation: true`, or the reply will
   interrupt itself. `demo/` shows both with AudioWorklets.
-- **`push` never blocks.** When too much input is waiting it takes nothing and throws `would_block`: keep reading events
-  and push again later, or drop live audio.
-- **Read the events.** A session with many unread events pauses until they are read.
-- **Downloads** are checked against pinned SHA-256 sums and kept with the Cache API. `baseUrl` loads from your own
-  mirror holding `<model id>/<file path>`, unpacked; files that are gzipped upstream cannot be checked there.
-- **Requirements:** a secure context (https or localhost), WebAssembly SIMD, module workers and JSON module imports.
+- **`push` never blocks.** When 10 seconds of audio or 65536 characters are waiting it takes nothing and throws
+  `would_block` (a push into an empty queue is always taken).
+- **Read the events.** A session with 64 unread events pauses until they are read.
+- **Files** are checked against pinned SHA-256 sums, both when fetched and when loaded. A `baseUrl` mirror holds the
+  files as published: `<model id>/<file path>`, with `.gz` added for those that are gzipped upstream. There is no proxy
+  option in a page.
+- **Requirements:** a secure context (https or localhost) with the Cache API, WebAssembly SIMD, module workers and JSON
+  module imports.
 
 ## Build, demo, test
 
@@ -50,11 +69,11 @@ Needs the `wasm32-unknown-unknown` target and `wasm-pack`.
 npm install
 npx playwright install chromium firefox
 npm run build
-npm run demo    # http://localhost:4173/demo/  (add ?models=/models with VOCAL_MAGE_MODELS set)
-VOCAL_MAGE_MODELS=/path/to/models npm test
+npm run demo    # http://localhost:4173/demo/  (add ?mirror=/mirror with VOCAL_MAGE_MIRROR set)
+VOCAL_MAGE_MIRROR=upstream npm test   # or a mirror folder
 ```
 
-Without `VOCAL_MAGE_MODELS` the tests that need models are skipped.
+Without `VOCAL_MAGE_MIRROR` the tests that need models are skipped.
 
 ## Licenses
 

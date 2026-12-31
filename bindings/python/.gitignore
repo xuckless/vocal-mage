@@ -1,0 +1,9 @@
+# The library copied in for development. Ignoring it also keeps a wheel build from adding it twice.
+src/vocal_mage/*.so
+src/vocal_mage/*.dylib
+src/vocal_mage/*.dll
+__pycache__/
+*.egg-info/
+dist/
+build/
+.venv/

@@ -1,12 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
 use tauri::ipc::{Channel, InvokeBody, Request};
+use tauri::{AppHandle, Manager, RunEvent, State};
 use vocal_mage::catalogue::{self, Job};
-use vocal_mage::{Event, ListenOptions, Model, Session, Word};
+use vocal_mage::{Event, ListenOptions, Model, Session, Warning, Word};
 use vocal_mage_fetch::FetchOptions;
+
+// Everything the library is told. It has no defaults and reads no environment variables.
+/// The model folder, inside the app's own data folder.
+const CACHE_FOLDER: &str = "models";
+/// `Some("http://host:port")`, or `None` to connect directly.
+const PROXY: Option<&str> = None;
+const THREADS: usize = 4;
+/// Names and terms to favour. Must stay empty for a model that takes none.
+const CONTEXT: &[&str] = &[];
 
 #[derive(Default)]
 struct App {
@@ -16,12 +26,27 @@ struct App {
     session: Mutex<Option<Arc<Session>>>,
 }
 
+impl App {
+    fn close(&self) {
+        if let Some(session) = self.session.lock().unwrap().take() {
+            // Cancel is never rejected.
+            let _ = session.cancel();
+        }
+        // Locked only while a download or load is under way; quitting must not wait for that.
+        if let Ok(mut model) = self.model.try_lock() {
+            drop(model.take());
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum UiEvent {
     Progress { done: u64, total: u64 },
+    Loading,
     Partial { text: String },
     Commit { text: String },
+    Warning { message: String },
     Done,
     Error { message: String },
 }
@@ -37,17 +62,25 @@ fn text(words: &[Word]) -> String {
     words.iter().map(|w| if w.join { w.text.clone() } else { format!(" {}", w.text) }).collect()
 }
 
-/// Download what is missing, then load.
-fn load(id: &str, events: &Channel<UiEvent>) -> vocal_mage::Result<Model> {
-    let options = FetchOptions { model: id.into(), cache_dir: None };
-    for event in vocal_mage_fetch::fetch(&options)?.events() {
-        match event {
-            Event::Progress { done, total } => drop(events.send(UiEvent::Progress { done, total })),
+fn warning(warning: Warning) -> UiEvent {
+    UiEvent::Warning { message: format!("{:?}: {}", warning.code, warning.message) }
+}
+
+/// Download what is missing and return the model's folder. The only step that uses the network.
+fn fetch(options: &FetchOptions, events: &Channel<UiEvent>) -> vocal_mage::Result<PathBuf> {
+    let download = vocal_mage_fetch::fetch(options)?;
+    for event in download.events() {
+        let event = match event {
+            Event::Progress { done, total } => UiEvent::Progress { done, total },
+            Event::Warning(w) => warning(w),
             Event::Error(error) => return Err(error),
-            _ => {}
-        }
+            _ => continue,
+        };
+        // Fails only when the window is gone.
+        let _ = events.send(event);
     }
-    Model::load(id, vocal_mage_fetch::model_dir(&options)?)
+    drop(download);
+    vocal_mage_fetch::model_dir(options)
 }
 
 #[tauri::command]
@@ -62,6 +95,7 @@ fn models() -> Vec<Choice> {
 // `async` keeps the download and load off the UI thread.
 #[tauri::command(async)]
 fn start(
+    handle: AppHandle,
     app: State<App>,
     model: String,
     language: String,
@@ -71,21 +105,32 @@ fn start(
     let mut cached = app.model.lock().unwrap();
     let loaded = match cached.as_ref().filter(|m| m.info().id == model) {
         Some(loaded) => loaded.clone(),
-        None => load(&model, &events).map_err(|e| e.message)?,
+        None => {
+            let options = FetchOptions {
+                model: model.clone(),
+                cache_dir: handle.path().app_data_dir().map_err(|e| e.to_string())?.join(CACHE_FOLDER),
+                proxy: PROXY.map(String::from),
+            };
+            let dir = fetch(&options, &events).map_err(|e| e.message)?;
+            let _ = events.send(UiEvent::Loading);
+            Model::load(&model, dir, THREADS).map_err(|e| e.message)?
+        }
     };
     *cached = Some(loaded.clone());
 
-    let options = ListenOptions { language, sample_rate, context: Vec::new() };
+    let context = CONTEXT.iter().map(|&term| term.to_owned()).collect();
+    let options = ListenOptions { language, sample_rate, context };
     let session = Arc::new(loaded.listen(&options).map_err(|e| e.message)?);
     if let Some(old) = app.session.lock().unwrap().replace(session.clone()) {
-        // Already finished sessions reject this, which is fine.
-        let _ = old.cancel();
+        old.cancel().map_err(|e| e.message)?;
     }
+    // The session is closed when both this thread and the app have dropped it.
     std::thread::spawn(move || {
         for event in session.events() {
             let event = match event {
                 Event::Partial { words } => UiEvent::Partial { text: text(&words) },
                 Event::Commit { words } => UiEvent::Commit { text: text(&words) },
+                Event::Warning(w) => warning(w),
                 Event::Done | Event::Cancelled => UiEvent::Done,
                 Event::Error(error) => UiEvent::Error { message: error.message },
                 _ => continue,
@@ -125,7 +170,7 @@ fn main() {
         .setup(|_app| {
             // WebKitGTK ships with the microphone switched off.
             #[cfg(target_os = "linux")]
-            tauri::Manager::get_webview_window(_app, "main").expect("the config has it").with_webview(|webview| {
+            Manager::get_webview_window(_app, "main").expect("the config has it").with_webview(|webview| {
                 use webkit2gtk::glib::prelude::Cast;
                 use webkit2gtk::{
                     PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt,
@@ -148,6 +193,11 @@ fn main() {
             })?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the app");
+        .build(tauri::generate_context!())
+        .expect("error while building the app")
+        .run(|handle, event| {
+            if let RunEvent::Exit = event {
+                handle.state::<App>().close();
+            }
+        });
 }

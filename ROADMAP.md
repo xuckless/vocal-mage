@@ -2,7 +2,7 @@
 
 **One library that gives any GUI app a voice.** Add one package, pick a model, and the app can listen and speak. It runs on the user's own machine, on an ordinary laptop CPU.
 
-Status: in development. Upstream facts checked 2026-12-30.
+Status: in development, version 1.1.0 in the source. Nothing is on a package registry yet. Upstream facts checked 2026-12-30.
 
 ## 1. What we are building
 
@@ -14,24 +14,32 @@ Adding voice to an app today means choosing models, reading their licenses, wiri
 | Hold a conversation the user can interrupt | Live speech to text, streaming speech, instant cancel | v1.0 |
 | Read text aloud | Text to speech | v1.0 |
 | Offer model, language and voice pickers | Built-in catalogue | v1.0 |
-| Download a model with a progress bar | Built-in downloader | v1.0 |
+| Download a model with a progress bar | Downloader, a call of its own | v1.0 |
+| Transcribe a recording or voice a text in one call | `transcribe`, `synthesize` | v1.0 |
 | Do all of this in a web page | Browser package | v1.1 |
 | Turn rambling dictation into clean text | On-device cleanup | v1.2 |
 
-The app keeps its microphone, speakers, echo cancellation and UI. We take audio or text in and hand events back.
+The app keeps its microphone, speakers, echo cancellation and UI. We take audio or text in and hand results or events back.
 
-What it should feel like (names not final):
+What it feels like:
 
 ```js
-const stt = await loadModel("tinyasr-en-es-it-pt", { onProgress });
-const session = stt.listen({ language: "en", sampleRate: 48000 });
+const id = "tinyasr-en-es-it-pt";
+const dir = await fetchModel({ id, cacheDir: "./models", proxy: null, onProgress: null });
+const stt = await loadModel({ id, dir, threads: 2 });
 
+// A whole recording.
+const { words, warnings } = await stt.transcribe(recording, { language: "en", sampleRate: 16000, context: [] });
+
+// Live.
+const session = stt.listen({ language: "en", sampleRate: 48000, context: [] });
 mic.on("data", (pcm) => session.push(pcm));
-
 for await (const event of session) {
   if (event.type === "partial") showDraft(event.words);
   if (event.type === "commit") appendFinal(event.words);
+  if (event.type === "warning") showWarning(event.code, event.message);
 }
+session.close();
 ```
 
 ### Which package a GUI app uses
@@ -48,9 +56,11 @@ for await (const event of session) {
 
 ## 2. Principles
 
-- **On device by default.** The core never touches the network. No telemetry.
-- **Same API for every model.** Switching model means changing an ID. Real differences are reported as capabilities, never hidden.
-- **Never freeze the UI.** Work runs on our threads. The app polls for events; we never call into it.
+- **On device.** The core never touches the network. No telemetry.
+- **Nothing implicit.** No global settings, environment variables, defaults or logs, and no surprise network use. Every option is required. Loading never downloads.
+- **Nothing silent.** A failure is an error. Anything short of failure that changed the result is a warning.
+- **Same API for every model.** Switching model means changing an ID, and the options that name a language or voice. Real differences are reported as capabilities, never hidden.
+- **Never freeze the UI.** Sessions run on our threads and the app reads their events; the core never calls into it. The one-call functions block, so wrappers and apps run them off the UI thread.
 - **Safe to ship.** Our code is Apache-2.0. Nothing GPL or non-commercial gets in, whether code, weights or voices.
 - **Small by default.** Models download separately, and apps take only the ones they use.
 
@@ -60,7 +70,7 @@ for await (const event of session) {
 
 | Model | Good for | Live partials | Languages | Download | License | Release |
 |---|---|---|---|---|---|---|
-| **TinyASR** (default) | Live use, small apps | Yes | 75, one per session | 30-38 MB per pack, plus 2 MB voice detector | Apache-2.0 | v1.0 |
+| **TinyASR** | Live use, small apps | Yes | 75, one per session | 30-38 MB per pack, plus 2 MB voice detector | Apache-2.0 | v1.0 |
 | **Whisper** base, small, large-v3-turbo | More languages in one file, larger models | No, text arrives after each pause | About 99 | 59, 190 or 574 MB * | Apache-2.0; turbo MIT | v1.0 |
 | Parakeet TDT 0.6B v3 | Bigger European-language model | To check | 25 | about 660 MB (ONNX int8) | CC-BY-4.0 | Later, needs ONNX |
 
@@ -72,7 +82,7 @@ TinyASR also supplies `tinylid`, a 4 MB language detector covering 78 languages.
 
 | Model | Good for | Languages | Download | License | Release |
 |---|---|---|---|---|---|
-| **Pocket TTS** (default) | Natural voice, several languages | 7 | 219 MB per language checked, plus voices | CC-BY-4.0, credit Kyutai | v1.0 |
+| **Pocket TTS** | Natural voice, several languages | 7 | 219 MB per language checked, plus voices | CC-BY-4.0, credit Kyutai | v1.0 |
 | **Phonon 31M** | Light English apps, browser | English | 64.5 MB, plus voices | Apache-2.0 | v1.0 |
 | KittenTTS 2 nano | Very small apps | 8 | 17 MB per language, plus voices | Apache-2.0 | Later, needs ONNX |
 | Kokoro 82M | Well-known alternative | English first | 92 MB | Apache-2.0 | Later, needs ONNX |
@@ -143,9 +153,30 @@ English, French, German, Spanish, Portuguese, Italian and Dutch: the seven that 
 
 **Catalogue.** One data table lists every model: ID, engine, files, checksums, languages, voices, capabilities, license and credit text. Pickers, downloads and license notices all read from it.
 
-**Model.** Loaded once, then shared by many sessions. Sessions keep it alive.
+**Model.** Loaded once from a folder, with a thread count the caller gives, then shared by many calls and sessions. Sessions keep it alive.
 
-**Session.** One listening stretch or one spoken reply, with its own worker thread and bounded queues. `push` copies its input and returns at once. If the queue is full it takes nothing and returns `WOULD_BLOCK`. If the app reads slowly, the worker waits; nothing is dropped.
+**Threads.** All speaking models in a process share one set of threads, fixed by the first one loaded. A model that asks for a different number is refused with an error. The math runtimes have developer switches in environment variables (`XN_`, `CANDLE_`, `RAYON_NUM_THREADS`); they are the runtimes' own, not options of ours.
+
+**Voices.** A loaded model keeps a voice prepared after its first use.
+
+**One-call functions.** `transcribe` takes a whole recording and returns words and warnings. `synthesize` takes a whole text and returns samples, sample rate and warnings. They block and run on the calling thread. A text with nothing to say in it is `INVALID_ARGUMENT`.
+
+**Options.** Every option is required, and "none" is written out: an empty context list, a null proxy. There is no default voice, cache folder or thread count, and the environment is not consulted.
+
+| Call | Options, all required |
+|---|---|
+| Fetch | model ID, cache folder, proxy (or none), progress callback (or none) where the call takes one |
+| Load | model ID, folder, threads |
+| Listen, transcribe | language, sample rate, context |
+| Speak, synthesize | language, voice, seed |
+| Clean | language |
+| Detect language | sample rate, allowed languages (empty for any) |
+
+**Fetching.** A separate call that the app makes. It puts one folder per model in the cache folder. The proxy is given explicitly or not used.
+
+**Session.** For live use: one listening stretch or one spoken reply, with its own worker thread and bounded queues. `push` copies its input and returns at once. If the queue is full it takes nothing and returns `WOULD_BLOCK`. If the app reads slowly, the worker waits; nothing is dropped.
+
+**Ending.** The caller ends things. Leaving a loop neither cancels nor closes. Wrappers with a garbage collector release an unclosed object with a warning.
 
 **Interrupting.** When the user talks over the app, cancel the speech session and open a new one for the next reply. The model stays loaded.
 
@@ -180,46 +211,60 @@ Every session uses this table. Downloads use it too, starting in Finishing becau
 | Cleanup | `text` | The next piece of cleaned text |
 | Speaking | `audio` | Samples and sample rate |
 | Download | `progress` | Bytes done and total |
+| All | `warning` | Code and message |
 | All | `done`, `cancelled`, `error` | Error has a code and message |
 
 Whisper sends no `partial`. Its `speech_start` and `end_of_turn` come from the shared voice detector.
+
+In the C ABI and Rust, `error` is the final event. In the other wrappers the iterator throws or returns it.
+
+Warning codes: `clipped_input`, `dropped_speech`, `skipped_text`, `kept_original`, `download_restarted`.
 
 ## 5. C ABI
 
 A sketch; `crates/vocal-mage-ffi/include/vocal_mage.h` is the real one. M3 freezes it. It covers everything the wrappers need, so no wrapper needs its own logic.
 
 ```c
-uint32_t    vm_abi_version(void);
-const char *vm_last_error(void);          /* this thread; valid until its next vm_ call */
+uint32_t vm_abi_version(void);
 
 /* Catalogue: static data, for pickers and credits */
 size_t               vm_catalogue_len(void);
 const vm_model_info *vm_catalogue_get(size_t i);
 
-/* Models */
-vm_status vm_model_load(const vm_model_config *cfg, vm_model **out);   /* from local paths */
+/* Models: reads a folder, never downloads */
+vm_status vm_model_load(const vm_model_config *cfg, vm_model **out, vm_error *error);
 void      vm_model_free(vm_model *m);
 
-/* Sessions */
-vm_status vm_stt_new  (vm_model *m, const vm_stt_config *cfg, vm_session **out);
-vm_status vm_tts_new  (vm_model *m, const vm_tts_config *cfg, vm_session **out);
-vm_status vm_fetch_new(const vm_fetch_config *cfg, vm_session **out);
+/* One call, one result; these block */
+vm_status vm_transcribe(const vm_model *m, const vm_stt_config *cfg, const float *pcm, size_t n,
+                        vm_result **out, vm_error *error);
+vm_status vm_speak(const vm_model *m, const vm_tts_config *cfg, const char *utf8, size_t n,
+                   vm_result **out, vm_error *error);
+void      vm_result_free(vm_result *result);
 
-vm_status vm_push_f32 (vm_session *s, const float *pcm, size_t n);
-vm_status vm_push_i16 (vm_session *s, const int16_t *pcm, size_t n);
-vm_status vm_push_text(vm_session *s, const char *utf8, size_t n);
-vm_status vm_finish(vm_session *s);
-vm_status vm_cancel(vm_session *s);
-vm_status vm_next(vm_session *s, int32_t timeout_ms, const vm_event **out);  /* 0 polls, -1 waits */
+/* Sessions */
+vm_status vm_stt_new  (const vm_model *m, const vm_stt_config *cfg, vm_session **out, vm_error *error);
+vm_status vm_tts_new  (const vm_model *m, const vm_tts_config *cfg, vm_session **out, vm_error *error);
+vm_status vm_clean_new(const vm_model *m, const vm_clean_config *cfg, vm_session **out, vm_error *error);
+vm_status vm_fetch_new(const vm_fetch_config *cfg, vm_session **out, vm_error *error);
+vm_status vm_fetch_dir(const vm_fetch_config *cfg, char *path, size_t cap, size_t *len, vm_error *error);
+
+vm_status vm_push_f32 (vm_session *s, const float *pcm, size_t n, vm_error *error);
+vm_status vm_push_i16 (vm_session *s, const int16_t *pcm, size_t n, vm_error *error);
+vm_status vm_push_text(vm_session *s, const char *utf8, size_t n, vm_error *error);
+vm_status vm_finish(vm_session *s, vm_error *error);
+vm_status vm_cancel(vm_session *s, vm_error *error);
+vm_status vm_next(vm_session *s, int32_t timeout_ms, const vm_event **out, vm_error *error);  /* 0 polls, -1 waits */
 void      vm_session_free(vm_session *s);
 
 /* Needs a language-detection model */
-vm_status vm_detect_language(vm_model *m, const float *pcm, size_t n, uint32_t rate,
-                             const char *const *allowed, size_t allowed_n,
-                             char *lang, size_t lang_cap, float *probability);
+vm_status vm_detect_language(const vm_model *m, const float *pcm, size_t n, uint32_t sample_rate,
+                             const char *const *allowed, size_t allowed_len,
+                             char *language, size_t cap, float *probability, vm_error *error);
 ```
 
 - Statuses: `OK`, `TIMEOUT`, `WOULD_BLOCK`, `END`, `INVALID_ARGUMENT`, `INVALID_STATE`, `UNSUPPORTED`, `MODEL_ERROR`, `NETWORK_ERROR`, `INTERNAL`.
+- Every call that can fail takes a `vm_error` to fill with a code and message. It is required. There is no last-error global.
 - `vm_next` returns `END` once the final event has been read.
 - Input is copied. An event is borrowed until the next `vm_next` or free on that session.
 - Different threads may push, finish, cancel and read. Only one reads at a time, and free must not race another call.
@@ -233,6 +278,9 @@ vm_status vm_detect_language(vm_model *m, const float *pcm, size_t n, uint32_t r
 | Node + Bun | One Node-API addon | `for await` | npm, prebuilt |
 | Python | cffi | Iterator and async iterator | PyPI wheels |
 | Go | cgo | `Next(ctx)` | Go module plus library archive |
+| Browser (v1.1) | WASM in a Web Worker | `for await` | npm |
+
+The rules every wrapper follows are in `bindings/EXPLICIT.md`.
 
 Loading and waiting must never block the Node event loop or hold Python's GIL.
 
@@ -241,7 +289,7 @@ Loading and waiting must never block the Node event loop or hold Python's GIL.
 **Platforms:** Linux x86_64 and arm64, macOS Apple Silicon, Windows x86_64.
 **Hardware floor:** 4 cores with AVX2, or Apple Silicon. No GPU.
 
-These numbers are proposals until M0 measures them on a 4-core laptop. They apply to the default models.
+These numbers are proposals until M0 measures them on a 4-core laptop. They apply to TinyASR and Pocket TTS.
 
 | Measure | Target |
 |---|---|
@@ -256,65 +304,76 @@ These numbers are proposals until M0 measures them on a 4-core laptop. They appl
 
 ## 7. Milestones
 
+A checked item is in the code. It does not mean section 6 has been measured or anything published.
+
 ### v1.0: native apps
 
 **M0. Prove the engines**
-- [ ] One Rust program that listens with TinyASR and speaks with Pocket TTS and Phonon
-- [ ] Check that the published `ptts` crate loads Pocket TTS; Kyutai's own binary uses a fork
-- [ ] Run Whisper on Candle. If it is too slow on the hardware floor, compare whisper.cpp as an optional feature
-- [ ] Get `speech_start` from the voice detector
+- [x] One Rust program that listens with TinyASR and speaks with Pocket TTS and Phonon
+- [x] Check that the published `ptts` crate loads Pocket TTS; Kyutai's own binary uses a fork
+- [x] Run Whisper on Candle
+- [ ] If Whisper is too slow on the hardware floor, compare whisper.cpp as an optional feature
+- [x] Get `speech_start` from the voice detector
 - [ ] Measure section 6, and memory per model and session
 - [ ] Listen to all seven languages with cleared voices
-- [ ] Build on every v1.0 platform, and compile the engines to WASM
+- [x] Build on every v1.0 platform, and compile the engines to WASM
 
 *Done when targets are confirmed and every risk in section 8 has an answer or an owner.*
 
 **M1. Listen and speak**
-- [ ] Workspace, tests and CI on all platforms, including a WASM compile check
-- [ ] Sessions, state table, queues, cancel
-- [ ] TinyASR: resampling, events, context phrases, language detection
-- [ ] Pocket TTS and Phonon: incremental text, streaming, voices
+- [x] Workspace, tests and CI on all platforms, including a WASM compile check
+- [x] Sessions, state table, queues, cancel
+- [x] TinyASR: resampling, events, context phrases, language detection
+- [x] Pocket TTS and Phonon: incremental text, streaming, voices
 
 *Done when a Rust app can hold an interruptible conversation.*
 
 **M2. Many models, one API**
-- [ ] Catalogue with capabilities, licenses and credits
-- [ ] Whisper
-- [ ] Downloads: pinned revision, SHA-256, resume, progress, cancel, custom cache folder
-- [ ] CI license check for crates, weights and voices
+- [x] Catalogue with capabilities, licenses and credits
+- [x] Whisper
+- [x] Downloads: pinned revision, SHA-256, resume, progress, cancel, cache folder and proxy given by the caller
+- [x] CI license check for crates, weights and voices
 
 *Done when changing a model ID is all it takes to switch, and a clean machine can fetch and run any v1.0 model.*
 
 **M3. C ABI**
-- [ ] Everything in section 5, a header checked against the Rust side, ownership docs
-- [ ] C test program under address and thread sanitizers
-- [ ] CI check that blocks breaking changes
+- [x] Everything in section 5, a header checked against the Rust side, ownership docs
+- [x] C test program under address and thread sanitizers
+- [x] CI check that blocks breaking changes
 
 *Done when a C program can download, listen, speak and interrupt.*
 
 **M4. Wrappers**
-- [ ] Node + Bun, Python, Go
-- [ ] One shared behaviour suite, run against all of them
+- [x] Node + Bun, Python, Go
+- [x] One shared behaviour suite, run against all of them
 
 *Done when each passes the suite, and only Go needs a C compiler to install.*
 
 **M5. Release 1.0**
-- [ ] Example GUI apps: Electron voice assistant, Tauri dictation, PySide read-aloud
-- [ ] Docs: quickstart per package, choosing a model, echo cancellation, credits
+- [ ] Example GUI apps: Electron voice assistant, Tauri dictation, PySide read-aloud (written, but not yet moved to the explicit API)
+- [x] Docs: quickstart per package, choosing a model, echo cancellation, credits
 - [ ] Section 6 met on real laptops
 - [ ] Publish. `vocal-mage` was free on crates.io, npm and PyPI on 2026-12-30
 
 *Done when all packages are published and the C ABI is frozen for 1.x.*
 
 ### v1.1: browser
-- [ ] TinyASR and Phonon 31M, both of which already run in WASM
+- [x] TinyASR and Phonon 31M, both of which already run in WASM
 - [ ] Trial Pocket TTS's small English models
-- [ ] Web Worker, with threads when the page allows them
-- [ ] Same events and async iterator as the Node package
+- [x] Web Worker, on one thread
+- [ ] Threads when the page allows them
+- [x] Same events and async iterator as the Node package
 
 *Done when the conversation example runs in current Chrome, Firefox and Safari with no server.*
 
 ### v1.2: clean dictation
+
+Unfinished, and off by default: it is behind the `cleanup` Cargo feature and no catalogue model uses it. Known problems:
+
+- Concurrent cleanup sessions wait on each other without fairness.
+- An unbroken string longer than a chunk is not split.
+- Facts can be lost on long input.
+
 - [ ] Compare cleanup models by size, speed and how often they change meaning
 - [ ] Cleanup session: text in, cleaned text out, same states and events
 - [ ] Dictation example with a raw/clean switch

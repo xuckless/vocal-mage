@@ -13,3 +13,5 @@
 - `src/lib.rs`: `Event::Silence` added. `Options::clock` must be `Send`, so a session can move between threads.
 - `src/ffi.rs`: `Event::Silence` written as `{"type":"silence","at":...}`.
 - `src/lid/mod.rs`: `allows` made public, to reject a list of languages the model knows none of.
+- `src/session.rs`: without `Options::clock` no clock is read, on any platform, so results depend only on the audio.
+- `src/text.rs`, `src/model.rs`, `src/kernels.rs`: the switches read from environment variables are gone.

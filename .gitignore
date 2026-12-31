@@ -9,4 +9,4 @@ dist/
 build/
 *.node
 /.lanes/
-/.claude/
+/bindings/node/package-lock.json

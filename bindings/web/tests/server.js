@@ -1,4 +1,4 @@
-// Serves the package, the test clips and, from VOCAL_MAGE_MODELS, the models over localhost.
+// Serves the package, the test clips and, from VOCAL_MAGE_MIRROR, a model mirror over localhost.
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const web = fileURLToPath(new URL('..', import.meta.url));
 const roots = {
-  '/models/': process.env.VOCAL_MAGE_MODELS,
+  '/mirror/': process.env.VOCAL_MAGE_MIRROR,
   '/clips/': join(web, '../../crates/vocal-mage/tests/data'),
   '/': web,
 };

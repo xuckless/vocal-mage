@@ -1,14 +1,23 @@
-/* vocal-mage: on-device speech to text and text to speech.
+/* vocal-mage: on-device speech to text and text to speech, as functions.
  *
- * Load a model, open a session, push audio or text, read events with vm_next.
+ * vm_transcribe takes audio and returns words. vm_speak takes text and returns audio. For live use, a session gives
+ * the same results piece by piece: push input, read events with vm_next.
+ *
+ * Nothing is implicit. The library has no global settings, reads no environment variables, picks no defaults and writes
+ * no logs. Everything a call depends on is in its arguments. Models and sessions belong to the caller, who frees them.
+ * One thing is shared: speaking models run on one set of threads for the whole process, as many as the first of them was
+ * loaded with. Loading another with a different number fails and says so.
+ *
+ * Nothing fails quietly. Every fallible call returns a status and fills the vm_error it is given, which is required.
+ * Anything short of failure that changed the result is a warning: an event in a session, a list in a vm_result.
  *
  * Strings are UTF-8. Input is copied. A NULL object gives VM_INVALID_ARGUMENT, except in the *_free functions, which
- * accept NULL. Functions that fail set a message for this thread: see vm_last_error.
+ * accept NULL.
  *
  * Threads: models may be shared freely. On one session, different threads may push, finish, cancel and read, but only
  * one may be inside vm_next at a time, and vm_session_free must not race any other call on that session.
  *
- * Config structs begin with struct_size: set it to sizeof the struct. Zero the rest before filling it in. */
+ * Config structs begin with struct_size: set it to sizeof the struct. Every field is required unless it says otherwise. */
 #ifndef VOCAL_MAGE_H
 #define VOCAL_MAGE_H
 
@@ -41,6 +50,26 @@ enum {
     VM_INTERNAL = -6
 };
 
+/* Why a call failed. Filled on every status below VM_OK and on VM_WOULD_BLOCK; otherwise code is VM_OK and message "". */
+typedef struct vm_error {
+    vm_status code;
+    char message[1020]; /* NUL-terminated; a longer one ends in "..." */
+} vm_error;
+
+typedef int32_t vm_warning_code;
+enum {
+    VM_WARNING_CLIPPED_INPUT = 0,    /* samples outside [-1, 1] were pushed; they are used as they are */
+    VM_WARNING_DROPPED_SPEECH = 1,   /* speech was heard but its transcript was not trustworthy and is left out */
+    VM_WARNING_SKIPPED_TEXT = 2,     /* text with nothing to say in it, or past the model's length limit, was left out */
+    VM_WARNING_KEPT_ORIGINAL = 3,    /* cleanup was not trustworthy; the text comes back as it was given */
+    VM_WARNING_DOWNLOAD_RESTARTED = 4 /* a partial download could not be continued and began again */
+};
+
+typedef struct vm_warning {
+    vm_warning_code code;
+    const char *message;
+} vm_warning;
+
 typedef int32_t vm_job;
 enum { VM_JOB_LISTEN = 0, VM_JOB_SPEAK = 1, VM_JOB_DETECT_LANGUAGE = 2, VM_JOB_CLEAN = 3 };
 
@@ -56,6 +85,7 @@ enum {
     VM_EVENT_AUDIO = 4,         /* samples, sample_rate */
     VM_EVENT_TEXT = 5,          /* text; the next piece of cleaned text */
     VM_EVENT_PROGRESS = 6,      /* bytes_done, bytes_total */
+    VM_EVENT_WARNING = 10,      /* warning, text */
     /* Exactly one of these ends every session. */
     VM_EVENT_DONE = 7,
     VM_EVENT_CANCELLED = 8,
@@ -86,7 +116,19 @@ typedef struct vm_event {
     const char *text;
     uint64_t bytes_done;
     uint64_t bytes_total;
+    vm_warning_code warning;
 } vm_event;
+
+/* What a one-call function returns. Free with vm_result_free. */
+typedef struct vm_result {
+    const vm_word *words; /* vm_transcribe */
+    size_t words_len;
+    const float *samples; /* vm_speak; mono */
+    size_t samples_len;
+    uint32_t sample_rate;
+    const vm_warning *warnings;
+    size_t warnings_len;
+} vm_result;
 
 typedef struct vm_voice {
     const char *id;
@@ -117,20 +159,22 @@ typedef struct vm_model_config {
     size_t struct_size;
     const char *id;  /* a vm_model_info.id */
     const char *dir; /* the folder holding its files */
+    uint32_t threads; /* that its work may use at once; 1 or more */
 } vm_model_config;
 
 typedef struct vm_stt_config {
     size_t struct_size;
-    const char *language;
-    uint32_t sample_rate; /* of the audio you push */
-    const char *const *context; /* names and terms to favour, or NULL */
+    const char *language;       /* exactly as in vm_model_info.languages */
+    uint32_t sample_rate;       /* of the audio you push */
+    const char *const *context; /* names and terms to favour; needs VM_CAP_CONTEXT unless context_len is 0 */
     size_t context_len;
 } vm_stt_config;
 
 typedef struct vm_tts_config {
     size_t struct_size;
     const char *language;
-    const char *voice; /* a vm_voice.id, or NULL for the model's first */
+    const char *voice; /* a vm_voice.id */
+    uint64_t seed;     /* the same seed, text and voice give the same speech, up to rounding */
 } vm_tts_config;
 
 typedef struct vm_clean_config {
@@ -141,49 +185,57 @@ typedef struct vm_clean_config {
 typedef struct vm_fetch_config {
     size_t struct_size;
     const char *id;        /* a vm_model_info.id */
-    const char *cache_dir; /* holds one folder per model; NULL for the per-user default */
+    const char *cache_dir; /* holds one folder per model */
+    const char *proxy;     /* "http://host:port", or NULL to connect directly; the environment is never consulted */
 } vm_fetch_config;
 
 VM_API uint32_t vm_abi_version(void);
-/* Why the last call on this thread failed. Never NULL. Valid until this thread's next vm_ call. */
-VM_API const char *vm_last_error(void);
 
-/* The models this library knows. Static: valid for the life of the process. */
+/* The models this library knows. Constant data: valid for the life of the process. */
 VM_API size_t vm_catalogue_len(void);
 VM_API const vm_model_info *vm_catalogue_get(size_t i); /* NULL when out of range */
 
 /* Reads files and blocks; never uses the network. Free with vm_model_free. */
-VM_API vm_status vm_model_load(const vm_model_config *config, vm_model **out);
+VM_API vm_status vm_model_load(const vm_model_config *config, vm_model **out, vm_error *error);
 /* Sessions already open keep working. */
 VM_API void vm_model_free(vm_model *model);
 
-/* Free each session with vm_session_free. */
-VM_API vm_status vm_stt_new(const vm_model *model, const vm_stt_config *config, vm_session **out);
-VM_API vm_status vm_tts_new(const vm_model *model, const vm_tts_config *config, vm_session **out);
-VM_API vm_status vm_clean_new(const vm_model *model, const vm_clean_config *config, vm_session **out);
-/* Downloads what is missing. Takes no input. */
-VM_API vm_status vm_fetch_new(const vm_fetch_config *config, vm_session **out);
+/* One call, one result. These block until done. */
+VM_API vm_status vm_transcribe(const vm_model *model, const vm_stt_config *config, const float *pcm, size_t n,
+                               vm_result **out, vm_error *error);
+VM_API vm_status vm_speak(const vm_model *model, const vm_tts_config *config, const char *utf8, size_t n,
+                          vm_result **out, vm_error *error);
+VM_API void vm_result_free(vm_result *result);
+
+/* Live sessions. Free each with vm_session_free. */
+VM_API vm_status vm_stt_new(const vm_model *model, const vm_stt_config *config, vm_session **out, vm_error *error);
+VM_API vm_status vm_tts_new(const vm_model *model, const vm_tts_config *config, vm_session **out, vm_error *error);
+VM_API vm_status vm_clean_new(const vm_model *model, const vm_clean_config *config, vm_session **out,
+                              vm_error *error);
+/* Downloads what is missing from cache_dir. Takes no input. */
+VM_API vm_status vm_fetch_new(const vm_fetch_config *config, vm_session **out, vm_error *error);
 /* Where that model's files are once fetched, for vm_model_config.dir. Writes a NUL-terminated path; *len gets its
  * length without the NUL. VM_INVALID_ARGUMENT if cap is too small, with *len set. */
-VM_API vm_status vm_fetch_dir(const vm_fetch_config *config, char *path, size_t cap, size_t *len);
+VM_API vm_status vm_fetch_dir(const vm_fetch_config *config, char *path, size_t cap, size_t *len, vm_error *error);
 
-/* None of these wait. Audio is mono, f32 in [-1, 1]. */
-VM_API vm_status vm_push_f32(vm_session *session, const float *pcm, size_t n);
-VM_API vm_status vm_push_i16(vm_session *session, const int16_t *pcm, size_t n);
-VM_API vm_status vm_push_text(vm_session *session, const char *utf8, size_t n);
-VM_API vm_status vm_finish(vm_session *session);
-VM_API vm_status vm_cancel(vm_session *session);
+/* None of these wait. Audio is mono, f32 in [-1, 1]; NaN and infinity are VM_INVALID_ARGUMENT. */
+VM_API vm_status vm_push_f32(vm_session *session, const float *pcm, size_t n, vm_error *error);
+VM_API vm_status vm_push_i16(vm_session *session, const int16_t *pcm, size_t n, vm_error *error);
+VM_API vm_status vm_push_text(vm_session *session, const char *utf8, size_t n, vm_error *error);
+VM_API vm_status vm_finish(vm_session *session, vm_error *error);
+/* Discards queued input and unread events. */
+VM_API vm_status vm_cancel(vm_session *session, vm_error *error);
 
 /* timeout_ms: 0 polls, -1 waits. On VM_OK, *out is valid until the next vm_next or free on this session. */
-VM_API vm_status vm_next(vm_session *session, int32_t timeout_ms, const vm_event **out);
+VM_API vm_status vm_next(vm_session *session, int32_t timeout_ms, const vm_event **out, vm_error *error);
 /* Cancels if still running, waits for the worker, then releases. */
 VM_API void vm_session_free(vm_session *session);
 
-/* Needs a VM_JOB_DETECT_LANGUAGE model. allowed: codes to choose among, or NULL for any. Blocks. Writes "" and 0 when
- * nobody speaks. */
+/* Needs a VM_JOB_DETECT_LANGUAGE model. allowed: codes to choose among, each one the model knows; allowed_len 0 means
+ * any. Blocks. Writes "" and 0 when nobody speaks. */
 VM_API vm_status vm_detect_language(const vm_model *model, const float *pcm, size_t n, uint32_t sample_rate,
                                     const char *const *allowed, size_t allowed_len, char *language, size_t cap,
-                                    float *probability);
+                                    float *probability, vm_error *error);
 
 #ifdef __cplusplus
 }

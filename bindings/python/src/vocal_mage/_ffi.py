@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -34,7 +35,8 @@ def _cdef(header: str) -> str:
 
 ffi = FFI()
 ffi.cdef(_cdef(HEADER.read_text(encoding="utf-8")))
-lib: Any = ffi.dlopen(os.environ.get("VOCAL_MAGE_LIB") or str(_PACKAGE / _LIBRARY))
+# Only ever the copy inside the package: no search path or environment variable can swap it.
+lib: Any = ffi.dlopen(str(_PACKAGE / _LIBRARY))
 if lib.vm_abi_version() != lib.VM_ABI_VERSION:
     raise ImportError(f"vocal-mage library has ABI {lib.vm_abi_version()}, expected {lib.VM_ABI_VERSION}")
 
@@ -59,43 +61,73 @@ class VocalMageError(Exception):
         self.message = message
 
 
+def invalid(message: str) -> VocalMageError:
+    return VocalMageError("invalid_argument", message)
+
+
 def string(pointer: Any) -> str:
-    return "" if pointer == ffi.NULL else ffi.string(pointer).decode("utf-8", "replace")
+    # A message cut short may end inside a character: show the bytes rather than fail or hide them.
+    return "" if pointer == ffi.NULL else ffi.string(pointer).decode("utf-8", "backslashreplace")
 
 
-def check(status: int) -> None:
-    if status != lib.VM_OK:
-        raise VocalMageError(CODES.get(status, "internal"), string(lib.vm_last_error()))
-
-
-def c_value(value: Any) -> Any:
-    if value is None:
-        return ffi.NULL
-    if isinstance(value, (str, os.PathLike)):
-        return ffi.new("char[]", os.fspath(value).encode())
-    return value
-
-
-def config(kind: str, **fields: Any) -> tuple[Any, dict[str, Any]]:
-    """A config struct, and the values that must stay alive while it is read."""
-    values = {name: c_value(value) for name, value in fields.items()}
-    return ffi.new(f"{kind} *", {"struct_size": ffi.sizeof(kind), **values}), values
+def call(function: Callable[..., int], *args: Any) -> int:
+    """Call a fallible C function, raising what it reports. Returns VM_OK, VM_TIMEOUT or VM_END."""
+    error = ffi.new("vm_error *")
+    status = function(*args, error)
+    if status < lib.VM_OK or status == lib.VM_WOULD_BLOCK:
+        raise VocalMageError(CODES[status], string(error.message))
+    return status
 
 
 def new(kind: str, make: Callable[..., int], *args: Any) -> Any:
     out = ffi.new(f"{kind} **")
-    check(make(*args, out))
+    call(make, *args, out)
     return out[0]
+
+
+def c_string(name: str, value: Any) -> Any:
+    if not isinstance(value, str):
+        raise invalid(f"{name} must be a str")
+    return ffi.new("char[]", value.encode())
+
+
+def c_strings(name: str, values: Any) -> tuple[Any, list[Any]]:
+    """A C array of strings, and the strings that must stay alive while it is read."""
+    if not isinstance(values, (list, tuple)):
+        raise invalid(f"{name} must be a list or tuple of str")
+    items = [c_string(name, value) for value in values]
+    return (ffi.new("char *[]", items) if items else ffi.NULL), items
+
+
+def config(kind: str, **fields: Any) -> tuple[Any, list[Any]]:
+    """A config struct, and the values that must stay alive while it is read. A wrong type names its field."""
+    struct = ffi.new(f"{kind} *", {"struct_size": ffi.sizeof(kind)})
+    alive = []
+    for name, value in fields.items():
+        if isinstance(value, (str, os.PathLike)):
+            value = ffi.new("char[]", os.fsdecode(value).encode())
+        try:
+            setattr(struct, name, value)
+        except (TypeError, OverflowError) as error:
+            raise invalid(f"{name}: {error}") from None
+        alive.append(value)
+    return struct, alive
+
+
+def _collected(free: Callable[[Any], None], pointer: Any, kind: str) -> None:
+    free(pointer)
+    warnings.warn(f"unclosed vocal-mage {kind}: call close() or use a with statement", ResourceWarning, stacklevel=2)
 
 
 class Handle:
     """A C object, freed once it is closed and no call is using it."""
 
-    def __init__(self, pointer: Any, free: Callable[[Any], None]) -> None:
+    def __init__(self, pointer: Any, free: Callable[[Any], None], kind: str) -> None:
         self._pointer = pointer
-        self._free = weakref.finalize(self, free, pointer)
+        self._free = free
+        self._collector = weakref.finalize(self, _collected, free, pointer, kind)
         # At exit a daemon thread may still be inside a call; the process takes the memory back anyway.
-        self._free.atexit = False
+        self._collector.atexit = False
         self._open = True
         self._users = 0
         self._lock = threading.Lock()
@@ -109,16 +141,23 @@ class Handle:
         try:
             yield self._pointer
         finally:
-            self._release(1)
+            self._release()
 
-    def close(self) -> None:
+    def close(self, before: Callable[[Any], object] = lambda pointer: None) -> None:
+        """Run `before` on the object, then free it as soon as no call is using it. Closing again does nothing."""
         with self._lock:
+            if not self._open:
+                return
             self._open = False
-        self._release(0)
+            self._users += 1
+        try:
+            before(self._pointer)
+        finally:
+            self._release()
 
-    def _release(self, finished: int) -> None:
+    def _release(self) -> None:
         with self._lock:
-            self._users -= finished
+            self._users -= 1
             idle = not self._open and self._users == 0
-        if idle:
-            self._free()  # a finalizer runs only once
+        if idle and self._collector.detach():
+            self._free(self._pointer)

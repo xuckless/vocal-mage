@@ -169,7 +169,7 @@ fn char_units(w: W, out: &mut Vec<W>) {
 /// previous word ended (`from` for the first), with the unvoiced frames at both ends cut off — a word after a pause
 /// begins where the speech does. `voiced(frame)`: the VAD flag of a 40 ms frame, None when not known (kept).
 pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> Vec<(f32, f32)> {
-    let lag = lag();
+    let lag = LAG;
     let mut out: Vec<(i64, i64)> = Vec::with_capacity(ws.len());
     for w in ws {
         // the emissions, moved back by the model's delay; never before the previous word
@@ -177,12 +177,6 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
         let mut b = ((w.tw.max(w.t) + 0.04 - lag) / 0.04).round() as i64;
         let mut a = a0;
         b = b.max(a + 1);
-        #[cfg(feature = "std")]
-        if std::env::var("TINYASR_NOTRIM").is_ok() {
-            out.push((a, b));
-            from = b as f64 * 0.04;
-            continue;
-        }
         while b - a > 1 && voiced(a) == Some(false) {
             a += 1;
         }
@@ -201,19 +195,10 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
     out.into_iter().map(|(a, b)| ((a as f64 * 0.04) as f32, (b as f64 * 0.04) as f32)).collect()
 }
 
-#[cfg(feature = "std")]
-fn lag() -> f64 {
-    std::env::var("TINYASR_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(LAG)
-}
-#[cfg(not(feature = "std"))]
-fn lag() -> f64 {
-    LAG
-}
-
 /// The word was decoded from audio that stops at `t` (s), sooner after its sound than the model's delay: its last
 /// emission came early, so it counts as written at the audio's end (`spans` then ends it with the speech).
 pub fn heard_until(w: &mut W, t: f64) {
-    w.tw = w.tw.max(t + lag() - 0.04);
+    w.tw = w.tw.max(t + LAG - 0.04);
 }
 
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.

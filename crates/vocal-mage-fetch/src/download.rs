@@ -8,12 +8,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{mem, thread};
-use ureq::config::ConfigBuilder;
 use ureq::tls::{RootCerts, TlsConfig};
-use ureq::typestate::AgentScope;
 use vocal_mage::catalogue::File;
 use vocal_mage::task::{Input, InputKind, Step, Task};
-use vocal_mage::{Error, ErrorCode, Event, Result};
+use vocal_mage::{Error, ErrorCode, Event, Result, WarningCode};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
 /// For each network wait, so a dead connection cannot hold up a cancel for longer.
@@ -76,7 +74,7 @@ impl Paths {
             name.push(suffix);
             PathBuf::from(name)
         };
-        let revision = file.sha256.get(..8).unwrap_or_default();
+        let revision = &file.sha256[..8];
         Self {
             note: beside(".ok"),
             partial: beside(&format!(".{revision}.part")),
@@ -104,16 +102,25 @@ fn network(file: &File, error: impl std::fmt::Display) -> Error {
 
 /// The partial files are useless: remove them so the next run starts clean.
 fn damaged(paths: &Paths, file: &File, why: impl std::fmt::Display) -> Error {
+    let mut message = format!("{}: {why}", file.url);
     for path in [&paths.partial, &paths.unpacked] {
-        // Best effort: the error already being reported matters more.
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            message += &format!("; delete {} yourself, it could not be removed: {error}", path.display());
+        }
     }
-    Error::new(ErrorCode::Model, format!("{}: {why}", file.url))
+    Error::new(ErrorCode::Model, message)
+}
+
+fn restarted(file: &File, why: &str) -> Step {
+    Step::Event(Event::warning(WarningCode::DownloadRestarted, format!("{}: began again: {why}", file.url)))
 }
 
 impl Download {
-    fn open(paths: Paths, file: &File) -> Result<Self> {
-        fs::create_dir_all(paths.done.parent().unwrap_or(Path::new("."))).map_err(disk)?;
+    /// With a warning when what an earlier run left is of no use.
+    fn open(paths: Paths, file: &File) -> Result<(Self, Step)> {
+        fs::create_dir_all(paths.done.parent().expect("a file below the model's folder")).map_err(disk)?;
         let partial = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -122,7 +129,9 @@ impl Download {
             .open(&paths.partial)
             .map_err(disk)?;
         let mut on_disk = partial.metadata().map_err(disk)?.len();
+        let mut step = Step::Working;
         if on_disk > file.size {
+            step = restarted(file, "the partial file is larger than the file itself");
             partial.set_len(0).map_err(disk)?;
             on_disk = 0;
         }
@@ -130,7 +139,7 @@ impl Download {
             true => Some(GzDecoder::new(fs::File::create(&paths.unpacked).map_err(disk)?)),
             false => None,
         };
-        Ok(Self { paths, partial, on_disk, received: 0, hasher: Sha256::new(), unpacked, body: None })
+        Ok((Self { paths, partial, on_disk, received: 0, hasher: Sha256::new(), unpacked, body: None }, step))
     }
 
     /// Verify, then move the file into place.
@@ -159,18 +168,17 @@ impl Download {
 }
 
 impl FetchTask {
-    pub(crate) fn new(dir: PathBuf, files: Vec<File>) -> Result<Self> {
-        // ureq takes the proxy from the environment unless told otherwise.
-        Self::with_config(dir, files, ureq::Agent::config_builder())
-    }
-
-    pub(crate) fn with_config(dir: PathBuf, files: Vec<File>, config: ConfigBuilder<AgentScope>) -> Result<Self> {
+    pub(crate) fn new(dir: PathBuf, files: Vec<File>, proxy: Option<&str>) -> Result<Self> {
+        let proxy = proxy.map(ureq::Proxy::new).transpose();
+        let proxy = proxy.map_err(|e| Error::new(ErrorCode::InvalidArgument, format!("proxy: {e}")))?;
         if let Some(file) = files.iter().find(|f| !stays_inside(&f.path)) {
             return Err(Error::new(ErrorCode::Model, format!("catalogue path leaves the folder: {:?}", file.path)));
         }
         // The system's trust store, so a company proxy's certificate is accepted.
         let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
-        let agent = config
+        let agent = ureq::Agent::config_builder()
+            // Said even when there is none, or ureq would take one from the environment.
+            .proxy(proxy)
             .tls_config(tls)
             .timeout_resolve(Some(TIMEOUT))
             .timeout_connect(Some(TIMEOUT))
@@ -223,7 +231,8 @@ impl FetchTask {
                     self.index += 1;
                     return Ok((State::Checking, self.progress(0)));
                 }
-                Ok((State::Downloading(Box::new(Download::open(paths, file)?)), Step::Working))
+                let (download, step) = Download::open(paths, file)?;
+                Ok((State::Downloading(Box::new(download)), step))
             }
             State::Downloading(download) => self.transfer(download),
             State::Done => Ok((State::Done, Step::Done)),
@@ -247,16 +256,18 @@ impl FetchTask {
                 request = request.header("Range", format!("bytes={received}-"));
             }
             let response = request.call().map_err(|e| network(file, e))?;
+            let mut step = Step::Working;
             if received > 0 && response.status() != 206 {
                 // The server will not resume: this answer is the whole file, so start over with it.
                 let Download { paths, partial, unpacked, .. } = *download;
                 partial.set_len(0).map_err(disk)?;
                 // Closed before reopening: a decoder writes out what it holds when dropped.
                 drop((partial, unpacked));
-                download = Box::new(Download::open(paths, file)?);
+                download = Box::new(Download::open(paths, file)?.0);
+                step = restarted(file, "the server cannot continue a download");
             }
             download.body = Some(response.into_body().into_reader());
-            return Ok((State::Downloading(download), Step::Working));
+            return Ok((State::Downloading(download), step));
         }
         let left = if replaying { download.on_disk } else { file.size } - received;
         let chunk = &mut self.buffer[..left.min(CHUNK as u64) as usize];

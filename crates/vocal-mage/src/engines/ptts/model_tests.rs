@@ -4,6 +4,7 @@
 //! and memory; those two only mean something with nextest's process per test.
 
 use super::*;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// (model folder, engine, language, TinyASR folder that hears it)
@@ -51,11 +52,11 @@ fn load((folder, engine, language, _): Setup, voices: &[&str]) -> Arc<dyn Engine
         "tested_languages": [], "voices": voices, "license": "", "credit": "", "source": "", "files": []
     }));
     let info = Box::leak(Box::new(info.unwrap()));
-    crate::engines::load(info, &models().join(folder)).unwrap()
+    crate::engines::load(info, &crate::engines::Files::Folder(models().join(folder)), 4).unwrap()
 }
 
-fn session(engine: &Arc<dyn Engine>, language: &str, voice: Option<&str>) -> Result<Box<dyn Task>> {
-    engine.clone().speak(&SpeakOptions { language: language.into(), voice: voice.map(Into::into) })
+fn session(engine: &Arc<dyn Engine>, language: &str, voice: &str) -> Result<Box<dyn Task>> {
+    engine.clone().speak(&SpeakOptions { language: language.into(), voice: voice.into(), seed: 1 })
 }
 
 /// Steps until the task wants input or is done, collecting the audio.
@@ -72,7 +73,7 @@ fn drain(task: &mut Box<dyn Task>, pcm: &mut Vec<f32>) -> Step {
     }
 }
 
-fn say(engine: &Arc<dyn Engine>, language: &str, voice: Option<&str>, pieces: &[&str]) -> Vec<f32> {
+fn say(engine: &Arc<dyn Engine>, language: &str, voice: &str, pieces: &[&str]) -> Vec<f32> {
     let mut task = session(engine, language, voice).unwrap();
     let mut pcm = Vec::new();
     for piece in pieces {
@@ -141,8 +142,8 @@ fn memory(field: &str) -> u64 {
     line.and_then(|rest| rest.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) / 1024
 }
 
-/// Speaks `text` and checks the audio. `voice` is a listed voice, or `None` for the folder's first.
-fn round_trip(setup: Setup, voice: Option<&str>, text: &str) {
+/// Speaks `text` and checks the audio.
+fn round_trip(setup: Setup, voice: &str, text: &str) {
     let (folder, _, language, hearing) = setup;
     let started = Instant::now();
     let engine = load(setup, &[]);
@@ -200,48 +201,48 @@ fn round_trip(setup: Setup, voice: Option<&str>, text: &str) {
 
 #[test]
 fn phonon_speaks_english() {
-    round_trip(PHONON, None, ENGLISH_TEXT);
+    round_trip(PHONON, "reuben", ENGLISH_TEXT);
 }
 
 #[test]
 fn pocket_speaks_english() {
-    round_trip(ENGLISH, Some("alba"), ENGLISH_TEXT);
+    round_trip(ENGLISH, "alba", ENGLISH_TEXT);
 }
 
 #[test]
 fn pocket_speaks_french() {
-    round_trip(FRENCH, Some("alba"), FRENCH_TEXT);
+    round_trip(FRENCH, "alba", FRENCH_TEXT);
 }
 
 #[test]
 fn pocket_speaks_german() {
-    round_trip(GERMAN, Some("alba"), GERMAN_TEXT);
+    round_trip(GERMAN, "alba", GERMAN_TEXT);
 }
 
 #[test]
 fn pocket_speaks_spanish() {
-    round_trip(SPANISH, Some("alba"), SPANISH_TEXT);
+    round_trip(SPANISH, "alba", SPANISH_TEXT);
 }
 
 #[test]
 fn pocket_speaks_italian() {
-    round_trip(ITALIAN, Some("alba"), ITALIAN_TEXT);
+    round_trip(ITALIAN, "alba", ITALIAN_TEXT);
 }
 
 #[test]
 fn pocket_speaks_portuguese() {
-    round_trip(PORTUGUESE, Some("alba"), PORTUGUESE_TEXT);
+    round_trip(PORTUGUESE, "alba", PORTUGUESE_TEXT);
 }
 
 #[test]
 fn pocket_speaks_dutch() {
-    round_trip(DUTCH, Some("daan"), DUTCH_TEXT);
+    round_trip(DUTCH, "daan", DUTCH_TEXT);
 }
 
 #[test]
 fn text_in_pieces_speaks_at_the_first_sentence() {
     let engine = load(ENGLISH, &[]);
-    let mut task = session(&engine, "en", None).unwrap();
+    let mut task = session(&engine, "en", "alba").unwrap();
     let mut pcm = Vec::new();
     let push = |task: &mut Box<dyn Task>, piece: &str, pcm: &mut Vec<f32>| {
         task.push(Input::Text(piece.into())).unwrap();
@@ -256,37 +257,55 @@ fn text_in_pieces_speaks_at_the_first_sentence() {
     task.finish().unwrap();
     assert_eq!(drain(&mut task, &mut pcm), Step::Done);
     assert!(pcm.len() > first, "finish speaks the rest");
-    let whole = say(&engine, "en", None, &["Good morning. How are you today"]);
+    let whole = say(&engine, "en", "alba", &["Good morning. How are you today"]);
     assert!(difference(&pcm, &whole) < SAME, "pieces change nothing");
     assert!(task.push(Input::Text("more".into())).is_err_and(|e| e.code == ErrorCode::InvalidState));
 }
 
 #[test]
-fn nothing_to_say_is_silent() {
-    for setup in [PHONON, FRENCH] {
+fn nothing_to_say_is_silent_and_said_so() {
+    // (pieces, warnings)
+    let rows: [(&[&str], usize); 5] = [(&[], 0), (&[""], 0), (&[" \n\t "], 0), (&["... "], 1), (&["«»!"], 1)];
+    for (setup, voice) in [(PHONON, "reuben"), (FRENCH, "alba")] {
         let engine = load(setup, &[]);
-        for pieces in [&[][..], &[""], &[" \n\t "], &["... ", "«»!"]] {
-            assert_eq!(say(&engine, setup.2, None, pieces), Vec::<f32>::new(), "{} {pieces:?}", setup.0);
+        for (pieces, expected) in rows {
+            let mut task = session(&engine, setup.2, voice).unwrap();
+            for piece in pieces {
+                task.push(Input::Text(piece.to_string())).unwrap();
+            }
+            task.finish().unwrap();
+            let mut warnings = 0;
+            loop {
+                match task.step().unwrap() {
+                    Step::Event(Event::Warning(warning)) => {
+                        assert_eq!(warning.code, WarningCode::SkippedText);
+                        warnings += 1;
+                    }
+                    Step::Done => break,
+                    Step::Working => {}
+                    step => panic!("{} {pieces:?}: {step:?}", setup.0),
+                }
+            }
+            assert_eq!(warnings, expected, "{} {pieces:?}", setup.0);
         }
     }
 }
 
 #[test]
-fn voices_and_languages() {
-    let text = &["Hello there."];
-    let listed = load(ENGLISH, &["missing", "marius", "alba"]);
+fn voices_seeds_and_languages() {
+    let text = "Hello there.";
     let unlisted = load(ENGLISH, &[]);
-    let by_name = |voice| say(&unlisted, "en", Some(voice), text);
-    let same = |a: &[f32], b: &[f32]| difference(a, b) < SAME;
-    let first_listed = say(&listed, "en", None, text);
-    assert!(same(&first_listed, &by_name("marius")), "the first listed voice the folder has");
-    assert!(same(&say(&unlisted, "en", None, text), &by_name("alba")), "the folder's first voice");
-    assert!(!same(&by_name("alba"), &by_name("marius")));
+    let alba = say(&unlisted, "en", "alba", &[text]);
+    assert!(difference(&alba, &say(&unlisted, "en", "alba", &[text])) < SAME, "one seed, one delivery");
+    assert!(difference(&alba, &say(&unlisted, "en", "marius", &[text])) > SAME);
+
+    let error = claim_threads(5).unwrap_err();
+    assert!(error.code == ErrorCode::InvalidArgument && error.message.contains('4'), "{error}");
 
     // (language, voice, what the message names)
     let voices: &[&str] = &["alba", "anna", "marius"];
     for (language, voice, named) in
-        [("en", Some("bob"), voices), ("en", Some("../alba"), voices), ("fr", None, &["en"])]
+        [("en", "bob", voices), ("en", "", voices), ("en", "../alba", voices), ("fr", "alba", &["en"])]
     {
         let error = session(&unlisted, language, voice).err().unwrap();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -295,7 +314,7 @@ fn voices_and_languages() {
         let choices: Vec<&str> = choices.split(", ").collect();
         assert!(named.iter().all(|name| choices.contains(name)), "{error}");
     }
-    let mut task = session(&unlisted, "en", None).unwrap();
+    let mut task = session(&unlisted, "en", "alba").unwrap();
     assert!(task.push(Input::Audio(vec![0.0])).is_err_and(|e| e.code == ErrorCode::InvalidArgument));
 }
 
@@ -304,7 +323,7 @@ fn downloaded_phonon_voices() {
     let engine = load(PHONON, &[]);
     for voice in ["zoey", "easton"] {
         let text = "The train leaves the station at nine tonight.";
-        let pcm = say(&engine, "en", Some(voice), &[text]);
+        let pcm = say(&engine, "en", voice, &[text]);
         let heard = transcribe(PHONON.3, "en", &pcm);
         assert!(error_rate(text, &heard) <= 0.2, "{voice}: heard {heard:?}");
     }
@@ -318,7 +337,7 @@ fn sessions_on_one_model_run_at_once() {
     let spoken: Vec<_> = std::thread::scope(|scope| {
         let threads = texts.map(|text| {
             let engine = &engine;
-            scope.spawn(move || say(engine, "en", None, &[text]))
+            scope.spawn(move || say(engine, "en", "reuben", &[text]))
         });
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     });

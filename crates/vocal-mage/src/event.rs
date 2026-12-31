@@ -10,6 +10,27 @@ pub struct Word {
     pub join: bool,
 }
 
+/// Something short of failure that changed the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarningCode {
+    /// Samples outside [-1, 1] were pushed; they are used as they are.
+    ClippedInput,
+    /// Speech was heard but its transcript was not trustworthy and is left out, whole or in part.
+    DroppedSpeech,
+    /// Text was not spoken, whole or in part.
+    SkippedText,
+    /// Cleanup was not trustworthy; the text comes back as it was given.
+    KeptOriginal,
+    /// A partial download could not be continued and began again.
+    DownloadRestarted,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warning {
+    pub code: WarningCode,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The user began to talk: the cue to stop speaking.
@@ -41,6 +62,7 @@ pub enum Event {
         done: u64,
         total: u64,
     },
+    Warning(Warning),
     // Exactly one of these ends every session.
     Done,
     Cancelled,
@@ -48,6 +70,10 @@ pub enum Event {
 }
 
 impl Event {
+    pub fn warning(code: WarningCode, message: impl Into<String>) -> Self {
+        Event::Warning(Warning { code, message: message.into() })
+    }
+
     pub fn is_final(&self) -> bool {
         matches!(self, Event::Done | Event::Cancelled | Event::Error(_))
     }

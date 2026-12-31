@@ -1,4 +1,7 @@
 // Package vocalmage is on-device speech to text and text to speech, over the vocal-mage C library.
+//
+// Nothing is implicit: every option is required, loading never downloads, every failure and warning reaches the
+// caller, and the caller closes what it opens.
 package vocalmage
 
 /*
@@ -11,7 +14,10 @@ package vocalmage
 import "C"
 
 import (
+	"fmt"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -77,15 +83,44 @@ func newError(status C.vm_status, message string) *Error {
 	return &Error{code, message}
 }
 
-// check runs one library call and reads its error. The message is per OS thread, so both stay on one.
-func check(call func() C.vm_status) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	switch status := call(); status {
+func invalid(message string) *Error { return &Error{CodeInvalidArgument, message} }
+
+type field struct{ name, value string }
+
+// required rejects a string that says nothing, or that C would silently cut short.
+func required(fields ...field) error {
+	for _, f := range fields {
+		if f.value == "" {
+			return invalid(f.name + " is empty")
+		}
+		if strings.ContainsRune(f.value, 0) {
+			return invalid(f.name + " holds a NUL byte")
+		}
+	}
+	return nil
+}
+
+// listed requires a list to be written out, even when empty.
+func listed(name string, items []string) error {
+	if items == nil {
+		return invalid(name + " is nil: write []string{} for none")
+	}
+	for _, item := range items {
+		if err := required(field{name, item}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// check runs one library call.
+func check(call func(*C.vm_error) C.vm_status) error {
+	var failure C.vm_error
+	switch status := call(&failure); status {
 	case C.VM_OK, C.VM_TIMEOUT, C.VM_END:
 		return nil
 	default:
-		return newError(status, C.GoString(C.vm_last_error()))
+		return newError(status, C.GoString(&failure.message[0]))
 	}
 }
 
@@ -97,20 +132,23 @@ type handle struct {
 	cleanup runtime.Cleanup
 }
 
-func newHandle(ptr unsafe.Pointer, free func(unsafe.Pointer)) *handle {
+func newHandle(what string, ptr unsafe.Pointer, free func(unsafe.Pointer)) *handle {
 	h := &handle{ptr: ptr, free: free}
-	// Freeing may wait for a worker, which must not hold up other cleanups.
-	h.cleanup = runtime.AddCleanup(h, func(p unsafe.Pointer) { go free(p) }, ptr)
+	h.cleanup = runtime.AddCleanup(h, func(p unsafe.Pointer) {
+		fmt.Fprintf(os.Stderr, "vocalmage: a %s was collected without Close; releasing it\n", what)
+		// Freeing may wait for a worker, which must not hold up other cleanups.
+		go free(p)
+	}, ptr)
 	return h
 }
 
-func (h *handle) use(call func(unsafe.Pointer) C.vm_status) error {
+func (h *handle) use(call func(unsafe.Pointer, *C.vm_error) C.vm_status) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if h.ptr == nil {
 		return &Error{CodeInvalidState, "already closed"}
 	}
-	return check(func() C.vm_status { return call(h.ptr) })
+	return check(func(failure *C.vm_error) C.vm_status { return call(h.ptr, failure) })
 }
 
 func (h *handle) close() {
@@ -131,14 +169,6 @@ func (a *arena) string(s string) *C.char {
 	c := C.CString(s)
 	*a = append(*a, unsafe.Pointer(c))
 	return c
-}
-
-// optional is NULL for the empty string.
-func (a *arena) optional(s string) *C.char {
-	if s == "" {
-		return nil
-	}
-	return a.string(s)
 }
 
 func (a *arena) strings(items []string) (**C.char, C.size_t) {

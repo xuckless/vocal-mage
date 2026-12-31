@@ -65,8 +65,6 @@ impl core::ops::Deref for Held<'_> {
 pub struct Session<'m> {
     m: Held<'m>,
     opt: Options,
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    t_start: std::time::Instant,
     lang: usize, // its place among the model's languages
     stream: crate::model::Stream,
     stoks: Vec<Token>,
@@ -126,8 +124,6 @@ impl<'m> Session<'m> {
         Ok(Session {
             stream: m.asr.stream(lang),
             m,
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            t_start: std::time::Instant::now(),
             opt,
             lang,
             stoks: Vec::new(),
@@ -249,14 +245,7 @@ impl<'m> Session<'m> {
     }
 
     fn now(&self) -> Option<f64> {
-        if let Some(c) = &self.opt.clock {
-            return Some(c());
-        }
-        // std::time::Instant panics on wasm32-unknown-unknown: the browser passes its clock
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        return Some(self.t_start.elapsed().as_secs_f64());
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        None
+        self.opt.clock.as_ref().map(|clock| clock())
     }
 
     /// Words out with the given texts, timed by [`spans`] from `from` (s).

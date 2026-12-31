@@ -1,6 +1,10 @@
 //! On-device speech to text and text to speech.
 //!
-//! Load a [`Model`], open a [`Session`] from it, push audio or text in, read [`Event`]s out.
+//! [`Model::transcribe`] takes audio and returns words; [`Model::synthesize`] takes text and returns audio. For live
+//! use a [`Session`] gives the same piece by piece.
+//!
+//! Nothing is implicit: every option is required, nothing is read from the environment, and whatever falls short of
+//! failure is a [`Warning`].
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "tinyasr")]
@@ -16,6 +20,6 @@ pub mod task;
 mod vad;
 
 pub use error::{Error, ErrorCode, Result};
-pub use event::{Event, Word};
-pub use model::{CleanOptions, ListenOptions, Model, SpeakOptions};
+pub use event::{Event, Warning, WarningCode, Word};
+pub use model::{CleanOptions, ListenOptions, Model, SpeakOptions, Speech, Transcript};
 pub use session::{Next, Session};

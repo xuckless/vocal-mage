@@ -1,4 +1,4 @@
-"""Events, copied out of the library so they stay valid."""
+"""Events and results, copied out of the library so they stay valid."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Union
 
-from ._ffi import CODES, ffi, lib, string
+from ._ffi import ffi, lib, string
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,15 @@ class Progress:
 
 
 @dataclass(frozen=True)
+class WarningEvent:
+    """Something short of a failure that changed the result."""
+
+    code: str
+    """clipped_input, dropped_speech, skipped_text, kept_original or download_restarted."""
+    message: str
+
+
+@dataclass(frozen=True)
 class Done:
     pass
 
@@ -69,27 +78,43 @@ class Cancelled:
 
 
 @dataclass(frozen=True)
-class ErrorEvent:
-    code: str
-    message: str
+class Transcription:
+    words: tuple[Word, ...]
+    warnings: tuple[WarningEvent, ...]
+
+
+@dataclass(frozen=True)
+class Speech:
+    samples: array[float]
+    """Mono float32."""
+    sample_rate: int
+    warnings: tuple[WarningEvent, ...]
 
 
 Event = Union[
-    SpeechStart, Partial, Commit, EndOfTurn, Audio, Text, Progress, Done, Cancelled, ErrorEvent
+    SpeechStart, Partial, Commit, EndOfTurn, Audio, Text, Progress, WarningEvent, Done, Cancelled
 ]
-FINAL = (Done, Cancelled, ErrorEvent)
+FINAL = (Done, Cancelled)
+
+_WARNINGS = {
+    lib.VM_WARNING_CLIPPED_INPUT: "clipped_input",
+    lib.VM_WARNING_DROPPED_SPEECH: "dropped_speech",
+    lib.VM_WARNING_SKIPPED_TEXT: "skipped_text",
+    lib.VM_WARNING_KEPT_ORIGINAL: "kept_original",
+    lib.VM_WARNING_DOWNLOAD_RESTARTED: "download_restarted",
+}
 
 
-def _words(event: Any) -> tuple[Word, ...]:
-    words = (event.words[i] for i in range(event.words_len))
+def _words(source: Any) -> tuple[Word, ...]:
+    words = (source.words[i] for i in range(source.words_len))
     return tuple(Word(string(w.text), w.start, w.end, bool(w.join)) for w in words)
 
 
-def _audio(event: Any) -> Audio:
+def _samples(source: Any) -> array[float]:
     samples = array("f")
-    if event.samples_len:
-        samples.frombytes(ffi.buffer(event.samples, event.samples_len * ffi.sizeof("float")))
-    return Audio(samples, event.sample_rate)
+    if source.samples_len:
+        samples.frombytes(ffi.buffer(source.samples, source.samples_len * ffi.sizeof("float")))
+    return samples
 
 
 _READERS: dict[int, Callable[[Any], Event]] = {
@@ -97,14 +122,28 @@ _READERS: dict[int, Callable[[Any], Event]] = {
     lib.VM_EVENT_PARTIAL: lambda e: Partial(_words(e)),
     lib.VM_EVENT_COMMIT: lambda e: Commit(_words(e)),
     lib.VM_EVENT_END_OF_TURN: lambda e: EndOfTurn(e.time, None if e.probability < 0 else e.probability),
-    lib.VM_EVENT_AUDIO: _audio,
+    lib.VM_EVENT_AUDIO: lambda e: Audio(_samples(e), e.sample_rate),
     lib.VM_EVENT_TEXT: lambda e: Text(string(e.text)),
     lib.VM_EVENT_PROGRESS: lambda e: Progress(e.bytes_done, e.bytes_total),
+    lib.VM_EVENT_WARNING: lambda e: WarningEvent(_WARNINGS[e.warning], string(e.text)),
     lib.VM_EVENT_DONE: lambda e: Done(),
     lib.VM_EVENT_CANCELLED: lambda e: Cancelled(),
-    lib.VM_EVENT_ERROR: lambda e: ErrorEvent(CODES.get(e.code, "internal"), string(e.text)),
 }
 
 
-def read(event: Any) -> Event:
+def read_event(event: Any) -> Event:
+    """Not for VM_EVENT_ERROR, which is raised rather than returned."""
     return _READERS[event.type](event)
+
+
+def _warnings(result: Any) -> tuple[WarningEvent, ...]:
+    rows = (result.warnings[i] for i in range(result.warnings_len))
+    return tuple(WarningEvent(_WARNINGS[w.code], string(w.message)) for w in rows)
+
+
+def read_transcription(result: Any) -> Transcription:
+    return Transcription(_words(result), _warnings(result))
+
+
+def read_speech(result: Any) -> Speech:
+    return Speech(_samples(result), result.sample_rate, _warnings(result))

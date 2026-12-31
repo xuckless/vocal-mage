@@ -15,14 +15,12 @@ mod types;
 pub use types::*;
 
 use args::{config, invalid, list, object, optional_text, text, texts, write_text};
-use std::cell::RefCell;
-use std::ffi::{CString, c_char};
+use std::ffi::c_char;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::{ptr, str};
-use vocal_mage::{CleanOptions, ListenOptions, Model, Next, Result, Session, SpeakOptions};
+use vocal_mage::{CleanOptions, Error, ErrorCode, ListenOptions, Model, Next, Result, Session, SpeakOptions};
 use vocal_mage_fetch::FetchOptions;
 
 pub struct vm_model(Model);
@@ -46,31 +44,45 @@ impl From<Session> for vm_session {
     }
 }
 
-thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::default();
+/// Put `failure` where the caller asked for it.
+///
+/// # Safety
+/// `error` is writable.
+unsafe fn report(error: *mut vm_error, code: vm_status, message: &str) {
+    let message = c_string(message);
+    let bytes = message.as_bytes();
+    let mut text = [0; size_of::<vm_error>() - size_of::<vm_status>()];
+    if bytes.len() < text.len() {
+        text[..bytes.len()].copy_from_slice(bytes);
+    } else {
+        let end = str::from_utf8(bytes).expect("it was a str").floor_char_boundary(text.len() - 4);
+        text[..end].copy_from_slice(&bytes[..end]);
+        text[end..end + 3].copy_from_slice(b"...");
+    }
+    // SAFETY: writable, says the caller.
+    unsafe { error.write(vm_error { code, message: text.map(|byte| byte as c_char) }) };
 }
 
-fn set_last_error(message: &str) {
-    // Fails only while the thread is being torn down, when nobody can ask any more.
-    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = c_string(message));
-}
-
-/// No panic crosses the boundary.
-fn shield<T>(fallback: T, call: impl FnOnce() -> T) -> T {
-    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|payload| {
+/// Run a fallible call: its status is returned, and `error` says why. No panic crosses the boundary.
+///
+/// # Safety
+/// `error` is NULL or writable.
+unsafe fn status(error: *mut vm_error, call: impl FnOnce() -> Result<vm_status>) -> vm_status {
+    if error.is_null() {
+        // Nowhere to say why, so nothing is done.
+        return VM_INVALID_ARGUMENT;
+    }
+    let result = panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|payload| {
         let cause = payload.downcast_ref::<&str>().copied().or(payload.downcast_ref::<String>().map(String::as_str));
-        set_last_error(&format!("vocal-mage panicked: {}", cause.unwrap_or("unknown cause")));
-        fallback
-    })
-}
-
-fn status(call: impl FnOnce() -> Result<vm_status>) -> vm_status {
-    shield(VM_INTERNAL, || {
-        call().unwrap_or_else(|error| {
-            set_last_error(&error.message);
-            status_of(error.code)
-        })
-    })
+        Err(Error::new(ErrorCode::Internal, format!("vocal-mage panicked: {}", cause.unwrap_or("unknown cause"))))
+    });
+    let (code, reported, message) = match result {
+        Ok(status) => (status, VM_OK, String::new()),
+        Err(failure) => (status_of(failure.code), status_of(failure.code), failure.message),
+    };
+    // SAFETY: not NULL, so writable.
+    unsafe { report(error, reported, &message) };
+    code
 }
 
 /// Hand a new handle to `out`, which holds NULL if that fails.
@@ -92,12 +104,10 @@ unsafe fn create<T>(out: *mut *mut T, make: impl FnOnce() -> Result<T>) -> Resul
 /// # Safety
 /// `handle` is NULL or came from [`create`] and is not used again.
 unsafe fn release<T>(handle: *mut T) {
-    shield((), || {
-        if !handle.is_null() {
-            // SAFETY: `create` made it with `Box::into_raw`, and the caller gives it up.
-            drop(unsafe { Box::from_raw(handle) });
-        }
-    });
+    if !handle.is_null() {
+        // SAFETY: `create` made it with `Box::into_raw`, and the caller gives it up.
+        drop(unsafe { Box::from_raw(handle) });
+    }
 }
 
 /// # Safety
@@ -106,41 +116,81 @@ unsafe fn fetch_options(ptr: *const vm_fetch_config) -> Result<FetchOptions> {
     // SAFETY: passed on from the caller.
     let config = unsafe { config(ptr) }?;
     // SAFETY: as above.
-    let (id, cache_dir) = unsafe { (text(config.id, "id")?, optional_text(config.cache_dir, "cache_dir")?) };
-    Ok(FetchOptions { model: id.to_owned(), cache_dir: cache_dir.map(PathBuf::from) })
+    let (id, cache_dir, proxy) = unsafe {
+        (text(config.id, "id")?, text(config.cache_dir, "cache_dir")?, optional_text(config.proxy, "proxy")?)
+    };
+    Ok(FetchOptions { model: id.to_owned(), cache_dir: cache_dir.into(), proxy: proxy.map(str::to_owned) })
+}
+
+/// # Safety
+/// As [`config`], with its strings.
+unsafe fn listen_options(ptr: *const vm_stt_config) -> Result<ListenOptions> {
+    // SAFETY: passed on from the caller.
+    let config = unsafe { config(ptr) }?;
+    // SAFETY: as above.
+    let (language, context) =
+        unsafe { (text(config.language, "language")?, texts(config.context, config.context_len, "context")?) };
+    Ok(ListenOptions {
+        language: language.to_owned(),
+        sample_rate: config.sample_rate,
+        context: context.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// # Safety
+/// As [`config`], with its strings.
+unsafe fn speak_options(ptr: *const vm_tts_config) -> Result<SpeakOptions> {
+    // SAFETY: passed on from the caller.
+    let config = unsafe { config(ptr) }?;
+    // SAFETY: as above.
+    let (language, voice) = unsafe { (text(config.language, "language")?, text(config.voice, "voice")?) };
+    Ok(SpeakOptions { language: language.to_owned(), voice: voice.to_owned(), seed: config.seed })
+}
+
+/// # Safety
+/// `utf8` is NULL or points to `n` readable bytes that outlive `'a`.
+unsafe fn spoken_text<'a>(utf8: *const c_char, n: usize) -> Result<&'a str> {
+    // SAFETY: passed on from the caller.
+    let text = str::from_utf8(unsafe { list(utf8.cast::<u8>(), n, "utf8") }?);
+    let text = text.map_err(|_| invalid("the text is not UTF-8"))?;
+    if text.contains('\0') {
+        return Err(invalid("the text has a NUL in it"));
+    }
+    Ok(text)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vm_abi_version() -> u32 {
-    shield(0, || VM_ABI_VERSION)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn vm_last_error() -> *const c_char {
-    shield(c"".as_ptr(), || LAST_ERROR.try_with(|last| last.borrow().as_ptr()).unwrap_or(c"".as_ptr()))
+    VM_ABI_VERSION
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vm_catalogue_len() -> usize {
-    shield(0, || CATALOGUE.0.len())
+    CATALOGUE.0.len()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vm_catalogue_get(i: usize) -> *const vm_model_info {
-    shield(ptr::null(), || CATALOGUE.0.get(i).map_or(ptr::null(), ptr::from_ref))
+    CATALOGUE.0.get(i).map_or(ptr::null(), ptr::from_ref)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_model_load(cfg: *const vm_model_config, out: *mut *mut vm_model) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_model_load(
+    cfg: *const vm_model_config,
+    out: *mut *mut vm_model,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract for `out`, `cfg` and the strings in it.
         unsafe {
             create(out, || {
                 let config = config(cfg)?;
-                Model::load(text(config.id, "id")?, text(config.dir, "dir")?).map(vm_model)
+                Model::load(text(config.id, "id")?, text(config.dir, "dir")?, config.threads as usize).map(vm_model)
             })
         }
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
@@ -150,27 +200,74 @@ pub unsafe extern "C" fn vm_model_free(model: *mut vm_model) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_transcribe(
+    model: *const vm_model,
+    cfg: *const vm_stt_config,
+    pcm: *const f32,
+    n: usize,
+    out: *mut *mut vm_result,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
+        // SAFETY: the header's contract for every pointer here and in the config.
+        unsafe {
+            create(out.cast::<*mut ResultView>(), || {
+                let (model, pcm) = (object(model, "model")?, list(pcm, n, "pcm")?);
+                model.0.transcribe(pcm, &listen_options(cfg)?).map(ResultView::from)
+            })
+        }
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_speak(
+    model: *const vm_model,
+    cfg: *const vm_tts_config,
+    utf8: *const c_char,
+    n: usize,
+    out: *mut *mut vm_result,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
+        // SAFETY: the header's contract for every pointer here and in the config.
+        unsafe {
+            create(out.cast::<*mut ResultView>(), || {
+                let (model, text) = (object(model, "model")?, spoken_text(utf8, n)?);
+                model.0.synthesize(text, &speak_options(cfg)?).map(ResultView::from)
+            })
+        }
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_result_free(result: *mut vm_result) {
+    // SAFETY: the header's contract: NULL or a result not used again, which `create` made as a `ResultView`.
+    unsafe { release(result.cast::<ResultView>()) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_stt_new(
     model: *const vm_model,
     cfg: *const vm_stt_config,
     out: *mut *mut vm_session,
+    error: *mut vm_error,
 ) -> vm_status {
-    status(|| {
+    let call = || {
         // SAFETY: the header's contract for every pointer here and in the config.
         unsafe {
             create(out, || {
                 let model = object(model, "model")?;
-                let config = config(cfg)?;
-                let context = texts(config.context, config.context_len, "context")?;
-                let options = ListenOptions {
-                    language: text(config.language, "language")?.to_owned(),
-                    sample_rate: config.sample_rate,
-                    context: context.into_iter().map(str::to_owned).collect(),
-                };
+                let options = listen_options(cfg)?;
                 model.0.listen(&options).map(vm_session::from)
             })
         }
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
@@ -178,22 +275,20 @@ pub unsafe extern "C" fn vm_tts_new(
     model: *const vm_model,
     cfg: *const vm_tts_config,
     out: *mut *mut vm_session,
+    error: *mut vm_error,
 ) -> vm_status {
-    status(|| {
+    let call = || {
         // SAFETY: the header's contract for every pointer here and in the config.
         unsafe {
             create(out, || {
                 let model = object(model, "model")?;
-                let config = config(cfg)?;
-                let voice = optional_text(config.voice, "voice")?;
-                let options = SpeakOptions {
-                    language: text(config.language, "language")?.to_owned(),
-                    voice: voice.map(str::to_owned),
-                };
+                let options = speak_options(cfg)?;
                 model.0.speak(&options).map(vm_session::from)
             })
         }
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
@@ -201,8 +296,9 @@ pub unsafe extern "C" fn vm_clean_new(
     model: *const vm_model,
     cfg: *const vm_clean_config,
     out: *mut *mut vm_session,
+    error: *mut vm_error,
 ) -> vm_status {
-    status(|| {
+    let call = || {
         // SAFETY: the header's contract for every pointer here and in the config.
         unsafe {
             create(out, || {
@@ -212,15 +308,23 @@ pub unsafe extern "C" fn vm_clean_new(
                 model.0.clean(&options).map(vm_session::from)
             })
         }
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_fetch_new(cfg: *const vm_fetch_config, out: *mut *mut vm_session) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_fetch_new(
+    cfg: *const vm_fetch_config,
+    out: *mut *mut vm_session,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract for `out`, `cfg` and the strings in it.
         unsafe { create(out, || vocal_mage_fetch::fetch(&fetch_options(cfg)?).map(vm_session::from)) }
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
@@ -229,8 +333,9 @@ pub unsafe extern "C" fn vm_fetch_dir(
     path: *mut c_char,
     cap: usize,
     len: *mut usize,
+    error: *mut vm_error,
 ) -> vm_status {
-    status(|| {
+    let call = || {
         // SAFETY: the header's contract for `cfg` and the strings in it.
         let options = unsafe { fetch_options(cfg) }?;
         if len.is_null() {
@@ -244,58 +349,89 @@ pub unsafe extern "C" fn vm_fetch_dir(
             write_text(dir, path, cap)?;
         }
         Ok(VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_push_f32(session: *const vm_session, pcm: *const f32, n: usize) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_push_f32(
+    session: *const vm_session,
+    pcm: *const f32,
+    n: usize,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract: a live session and `n` samples.
         let (handle, pcm) = unsafe { (object(session, "session")?, list(pcm, n, "pcm")?) };
         handle.session.push_f32(pcm).map(|()| VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_push_i16(session: *const vm_session, pcm: *const i16, n: usize) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_push_i16(
+    session: *const vm_session,
+    pcm: *const i16,
+    n: usize,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract: a live session and `n` samples.
         let (handle, pcm) = unsafe { (object(session, "session")?, list(pcm, n, "pcm")?) };
         handle.session.push_i16(pcm).map(|()| VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_push_text(session: *const vm_session, utf8: *const c_char, n: usize) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_push_text(
+    session: *const vm_session,
+    utf8: *const c_char,
+    n: usize,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract: a live session and `n` bytes.
-        let (handle, bytes) = unsafe { (object(session, "session")?, list(utf8.cast::<u8>(), n, "utf8")?) };
-        let text = str::from_utf8(bytes).map_err(|_| invalid("the text is not UTF-8"))?;
+        let (handle, text) = unsafe { (object(session, "session")?, spoken_text(utf8, n)?) };
         handle.session.push_text(text).map(|()| VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_finish(session: *const vm_session) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_finish(session: *const vm_session, error: *mut vm_error) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract: NULL or a live session.
         let handle = unsafe { object(session, "session") }?;
         handle.session.finish().map(|()| VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_cancel(session: *const vm_session) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_cancel(session: *const vm_session, error: *mut vm_error) -> vm_status {
+    let call = || {
         // SAFETY: the header's contract: NULL or a live session.
         let handle = unsafe { object(session, "session") }?;
         handle.session.cancel().map(|()| VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_next(session: *const vm_session, timeout_ms: i32, out: *mut *const vm_event) -> vm_status {
-    status(|| {
+pub unsafe extern "C" fn vm_next(
+    session: *const vm_session,
+    timeout_ms: i32,
+    out: *mut *const vm_event,
+    error: *mut vm_error,
+) -> vm_status {
+    let call = || {
         if out.is_null() {
             return Err(invalid("out is NULL"));
         }
@@ -323,7 +459,9 @@ pub unsafe extern "C" fn vm_next(session: *const vm_session, timeout_ms: i32, ou
             Next::TimedOut => VM_TIMEOUT,
             Next::End => VM_END,
         })
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }
 
 #[unsafe(no_mangle)]
@@ -343,8 +481,9 @@ pub unsafe extern "C" fn vm_detect_language(
     language: *mut c_char,
     cap: usize,
     probability: *mut f32,
+    error: *mut vm_error,
 ) -> vm_status {
-    status(|| {
+    let call = || {
         if language.is_null() || cap == 0 || probability.is_null() {
             return Err(invalid("language, cap or probability is missing"));
         }
@@ -359,5 +498,7 @@ pub unsafe extern "C" fn vm_detect_language(
             probability.write(score);
         }
         Ok(VM_OK)
-    })
+    };
+    // SAFETY: the header's contract: NULL or writable.
+    unsafe { status(error, call) }
 }

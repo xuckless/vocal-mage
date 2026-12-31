@@ -3,7 +3,7 @@
 //! A task is synchronous and never waits, so a worker thread ([`crate::Session`]) and a browser worker can both drive it:
 //! push input, then call `step` until it answers [`Step::Idle`].
 
-use crate::{Event, Result};
+use crate::{Error, ErrorCode, Event, Result, WarningCode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
@@ -40,4 +40,62 @@ pub trait Task: Send {
     fn finish(&mut self) -> Result<()>;
     /// Do one short piece of work. Cancelling takes effect between steps.
     fn step(&mut self) -> Result<Step>;
+}
+
+/// Audio that is not a number has no meaning to any engine.
+pub(crate) fn check_audio(pcm: &[f32]) -> Result<()> {
+    match pcm.iter().position(|sample| !sample.is_finite()) {
+        None => Ok(()),
+        Some(at) => Err(Error::new(ErrorCode::InvalidArgument, format!("sample {at} is {}", pcm[at]))),
+    }
+}
+
+/// Checks the audio on its way to a listening task.
+pub(crate) struct Checked {
+    task: Box<dyn Task>,
+    clipping: Clipping,
+}
+
+enum Clipping {
+    Unseen,
+    Seen(Event),
+    Reported,
+}
+
+impl Checked {
+    pub fn new(task: Box<dyn Task>) -> Self {
+        Self { task, clipping: Clipping::Unseen }
+    }
+}
+
+impl Task for Checked {
+    fn input_kind(&self) -> InputKind {
+        self.task.input_kind()
+    }
+
+    fn push(&mut self, input: Input) -> Result<()> {
+        if let Input::Audio(pcm) = &input {
+            check_audio(pcm)?;
+            let loudest = pcm.iter().fold(0.0f32, |max, sample| max.max(sample.abs()));
+            if loudest > 1.0 && matches!(self.clipping, Clipping::Unseen) {
+                let message =
+                    format!("samples reach {loudest}, outside [-1, 1]; this is reported once for each session");
+                self.clipping = Clipping::Seen(Event::warning(WarningCode::ClippedInput, message));
+            }
+        }
+        self.task.push(input)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.task.finish()
+    }
+
+    fn step(&mut self) -> Result<Step> {
+        if let Clipping::Seen(event) = &self.clipping {
+            let event = event.clone();
+            self.clipping = Clipping::Reported;
+            return Ok(Step::Event(event));
+        }
+        self.task.step()
+    }
 }

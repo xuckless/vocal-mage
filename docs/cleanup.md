@@ -2,6 +2,12 @@
 
 Text in, cleaned text out: fillers and abandoned starts go, self-corrections are applied, punctuation is added. English only.
 
+**Unfinished, and off by default.** It is behind the `cleanup` Cargo feature and no catalogue model uses it, so a normal build cannot clean anything. Known problems:
+
+- Concurrent cleanup sessions wait on each other without fairness.
+- An unbroken string longer than a chunk is not split.
+- Facts can be lost on long input.
+
 ## Model
 
 [hemlo231/halo-dictation-cleanup-qwen2.5-0.5b](https://huggingface.co/hemlo231/halo-dictation-cleanup-qwen2.5-0.5b), revision `2eb86bbeb511091f95ec16574c8ca00ce09a6215`. Apache-2.0, a fine-tune of Qwen2.5-0.5B-Instruct (Apache-2.0).
@@ -31,7 +37,7 @@ The dictation is the user turn, in the Qwen2.5 chat template. Decoding is greedy
 
 - Each line is cleaned on its own, once a newline closes it or input ends. Lines over 60 words are cut at a sentence end.
 - One `text` event per cleaned piece, not per token: a piece is checked before it is shown, and shown text cannot be taken back.
-- The piece comes back as dictated if the model runs past 1.5 times its length plus 16 tokens, returns nothing, or changes anything in double quotes.
+- The piece comes back as dictated, after a `kept_original` warning, if the model runs past 1.5 times its length plus 16 tokens, returns nothing, uses a word nobody dictated, or changes anything in double quotes.
 - Sessions of one model take turns, one piece at a time.
 
 ## Limits
@@ -41,7 +47,7 @@ The dictation is the user turn, in the Qwen2.5 chat template. Decoding is greedy
 
 ## Speed and memory
 
-8-bit weights, 4 threads pinned to 4 performance cores (`RAYON_NUM_THREADS=4 taskset -c 0-7`) of an i7-14700F, two runs with a load average around 10 on 28 threads. Not measured on an idle machine or a laptop.
+8-bit weights, 4 threads pinned to 4 performance cores (`taskset -c 0-7`) of an i7-14700F, two runs with a load average around 10 on 28 threads. Not measured on an idle machine or a laptop.
 
 | Measure | Result |
 |---|---|

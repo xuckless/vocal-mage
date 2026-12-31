@@ -3,7 +3,7 @@
 use std::ffi::{CString, c_char};
 use std::sync::LazyLock;
 use vocal_mage::catalogue::{self, Job, ModelInfo};
-use vocal_mage::{ErrorCode, Event, Word};
+use vocal_mage::{ErrorCode, Event, Speech, Transcript, Warning, WarningCode, Word};
 
 pub type vm_status = i32;
 pub const VM_OK: vm_status = 0;
@@ -40,6 +40,26 @@ pub const VM_EVENT_PROGRESS: vm_event_type = 6;
 pub const VM_EVENT_DONE: vm_event_type = 7;
 pub const VM_EVENT_CANCELLED: vm_event_type = 8;
 pub const VM_EVENT_ERROR: vm_event_type = 9;
+pub const VM_EVENT_WARNING: vm_event_type = 10;
+
+pub type vm_warning_code = i32;
+pub const VM_WARNING_CLIPPED_INPUT: vm_warning_code = 0;
+pub const VM_WARNING_DROPPED_SPEECH: vm_warning_code = 1;
+pub const VM_WARNING_SKIPPED_TEXT: vm_warning_code = 2;
+pub const VM_WARNING_KEPT_ORIGINAL: vm_warning_code = 3;
+pub const VM_WARNING_DOWNLOAD_RESTARTED: vm_warning_code = 4;
+
+#[repr(C)]
+pub struct vm_error {
+    pub code: vm_status,
+    pub message: [c_char; 1020],
+}
+
+#[repr(C)]
+pub struct vm_warning {
+    pub code: vm_warning_code,
+    pub message: *const c_char,
+}
 
 #[repr(C)]
 pub struct vm_word {
@@ -64,6 +84,19 @@ pub struct vm_event {
     pub text: *const c_char,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    pub warning: vm_warning_code,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct vm_result {
+    pub words: *const vm_word,
+    pub words_len: usize,
+    pub samples: *const f32,
+    pub samples_len: usize,
+    pub sample_rate: u32,
+    pub warnings: *const vm_warning,
+    pub warnings_len: usize,
 }
 
 #[repr(C)]
@@ -98,6 +131,7 @@ pub struct vm_model_config {
     pub struct_size: usize,
     pub id: *const c_char,
     pub dir: *const c_char,
+    pub threads: u32,
 }
 
 #[repr(C)]
@@ -114,6 +148,7 @@ pub struct vm_tts_config {
     pub struct_size: usize,
     pub language: *const c_char,
     pub voice: *const c_char,
+    pub seed: u64,
 }
 
 #[repr(C)]
@@ -127,6 +162,7 @@ pub struct vm_fetch_config {
     pub struct_size: usize,
     pub id: *const c_char,
     pub cache_dir: *const c_char,
+    pub proxy: *const c_char,
 }
 
 pub fn status_of(code: ErrorCode) -> vm_status {
@@ -141,9 +177,19 @@ pub fn status_of(code: ErrorCode) -> vm_status {
     }
 }
 
-/// C strings end at the first NUL, so none may be inside one.
+fn warning_of(code: WarningCode) -> vm_warning_code {
+    match code {
+        WarningCode::ClippedInput => VM_WARNING_CLIPPED_INPUT,
+        WarningCode::DroppedSpeech => VM_WARNING_DROPPED_SPEECH,
+        WarningCode::SkippedText => VM_WARNING_SKIPPED_TEXT,
+        WarningCode::KeptOriginal => VM_WARNING_KEPT_ORIGINAL,
+        WarningCode::DownloadRestarted => VM_WARNING_DOWNLOAD_RESTARTED,
+    }
+}
+
+/// C strings end at the first NUL, so one inside is shown as U+FFFD. No input has any: `vm_push_text` rejects them.
 pub fn c_string(text: &str) -> CString {
-    CString::new(text.replace('\0', "\u{fffd}")).unwrap_or_default()
+    CString::new(text.replace('\0', "\u{fffd}")).expect("every NUL was replaced")
 }
 
 fn leak_str(text: &str) -> *const c_char {
@@ -204,6 +250,63 @@ pub fn model_info(model: &ModelInfo) -> vm_model_info {
     }
 }
 
+/// The texts that the words point to, and the words.
+fn c_words(words: &[Word]) -> (Vec<CString>, Vec<vm_word>) {
+    let texts: Vec<CString> = words.iter().map(|word| c_string(&word.text)).collect();
+    let words = words
+        .iter()
+        .zip(&texts)
+        .map(|(word, text)| vm_word { text: text.as_ptr(), start: word.start, end: word.end, join: word.join.into() })
+        .collect();
+    (texts, words)
+}
+
+/// A one-call result, owning everything `raw` points to. `raw` is first, so a pointer to one is a pointer to the other.
+#[repr(C)]
+pub struct ResultView {
+    raw: vm_result,
+    words: Vec<vm_word>,
+    texts: Vec<CString>,
+    samples: Vec<f32>,
+    warnings: Vec<vm_warning>,
+}
+
+impl ResultView {
+    fn new(words: &[Word], samples: Vec<f32>, sample_rate: u32, warnings: &[Warning]) -> Self {
+        let (mut texts, words) = c_words(words);
+        let messages: Vec<CString> = warnings.iter().map(|warning| c_string(&warning.message)).collect();
+        let warnings: Vec<vm_warning> = warnings
+            .iter()
+            .zip(&messages)
+            .map(|(warning, message)| vm_warning { code: warning_of(warning.code), message: message.as_ptr() })
+            .collect();
+        // The strings' own buffers stay where they are.
+        texts.extend(messages);
+        let raw = vm_result {
+            words: words.as_ptr(),
+            words_len: words.len(),
+            samples: samples.as_ptr(),
+            samples_len: samples.len(),
+            sample_rate,
+            warnings: warnings.as_ptr(),
+            warnings_len: warnings.len(),
+        };
+        Self { raw, words, texts, samples, warnings }
+    }
+}
+
+impl From<Transcript> for ResultView {
+    fn from(transcript: Transcript) -> Self {
+        Self::new(&transcript.words, Vec::new(), 0, &transcript.warnings)
+    }
+}
+
+impl From<Speech> for ResultView {
+    fn from(speech: Speech) -> Self {
+        Self::new(&[], speech.samples, speech.sample_rate, &speech.warnings)
+    }
+}
+
 /// One event as C sees it, owning everything `raw` points to.
 #[derive(Default)]
 pub struct EventView {
@@ -218,17 +321,7 @@ unsafe impl Send for EventView {}
 
 impl EventView {
     fn set_words(&mut self, words: Vec<Word>) {
-        self.texts = words.iter().map(|word| c_string(&word.text)).collect();
-        self.words = words
-            .iter()
-            .zip(&self.texts)
-            .map(|(word, text)| vm_word {
-                text: text.as_ptr(),
-                start: word.start,
-                end: word.end,
-                join: word.join.into(),
-            })
-            .collect();
+        (self.texts, self.words) = c_words(&words);
         self.raw.words = self.words.as_ptr();
         self.raw.words_len = self.words.len();
     }
@@ -276,6 +369,11 @@ impl From<Event> for EventView {
                 view.raw.bytes_done = done;
                 view.raw.bytes_total = total;
                 VM_EVENT_PROGRESS
+            }
+            Event::Warning(warning) => {
+                view.raw.warning = warning_of(warning.code);
+                view.set_text(&warning.message);
+                VM_EVENT_WARNING
             }
             Event::Done => VM_EVENT_DONE,
             Event::Cancelled => VM_EVENT_CANCELLED,

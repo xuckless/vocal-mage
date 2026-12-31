@@ -34,18 +34,21 @@ fn rust_matches_the_header() {
         vm_word { text, start, end, join }
         vm_event {
             r#type, code, time, probability, words, words_len, samples, samples_len, sample_rate, text, bytes_done,
-            bytes_total
+            bytes_total, warning
         }
+        vm_error { code, message }
+        vm_warning { code, message }
+        vm_result { words, words_len, samples, samples_len, sample_rate, warnings, warnings_len }
         vm_voice { id, name, language, license, credit }
         vm_model_info {
             id, name, job, capabilities, languages, languages_len, tested_languages, tested_languages_len, voices,
             voices_len, license, credit, source, download_size
         }
-        vm_model_config { struct_size, id, dir }
+        vm_model_config { struct_size, id, dir, threads }
         vm_stt_config { struct_size, language, sample_rate, context, context_len }
-        vm_tts_config { struct_size, language, voice }
+        vm_tts_config { struct_size, language, voice, seed }
         vm_clean_config { struct_size, language }
-        vm_fetch_config { struct_size, id, cache_dir }
+        vm_fetch_config { struct_size, id, cache_dir, proxy }
     }
     values! { rows:
         VM_ABI_VERSION
@@ -54,7 +57,9 @@ fn rust_matches_the_header() {
         VM_JOB_LISTEN VM_JOB_SPEAK VM_JOB_DETECT_LANGUAGE VM_JOB_CLEAN
         VM_CAP_PARTIALS VM_CAP_END_OF_TURN_PROBABILITY VM_CAP_CONTEXT
         VM_EVENT_SPEECH_START VM_EVENT_PARTIAL VM_EVENT_COMMIT VM_EVENT_END_OF_TURN VM_EVENT_AUDIO VM_EVENT_TEXT
-        VM_EVENT_PROGRESS VM_EVENT_DONE VM_EVENT_CANCELLED VM_EVENT_ERROR
+        VM_EVENT_PROGRESS VM_EVENT_DONE VM_EVENT_CANCELLED VM_EVENT_ERROR VM_EVENT_WARNING
+        VM_WARNING_CLIPPED_INPUT VM_WARNING_DROPPED_SPEECH VM_WARNING_SKIPPED_TEXT VM_WARNING_KEPT_ORIGINAL
+        VM_WARNING_DOWNLOAD_RESTARTED
     }
     let mut source = String::from("#include <vocal_mage.h>\n");
     for (expression, value) in rows {
@@ -71,9 +76,17 @@ fn rust_matches_the_header() {
     assert!(clang.wait().unwrap().success(), "the Rust side and the header disagree (see clang's output)");
 }
 
-fn last_error() -> String {
-    // SAFETY: never NULL, and read before this thread's next call.
-    unsafe { CStr::from_ptr(vm_last_error()) }.to_str().unwrap().to_owned()
+/// Run `call` as an export would: its status, and what it says went wrong.
+fn outcome(call: impl FnOnce() -> Result<vm_status>) -> (vm_status, vm_status, String) {
+    let mut error = vm_error { code: 99, message: [1; 1020] };
+    // SAFETY: writable.
+    let status = unsafe { status(&mut error, call) };
+    (status, error.code, read(error.message.as_ptr()))
+}
+
+/// Somewhere for a call that is not expected to fail to say why.
+fn no_error() -> vm_error {
+    vm_error { code: 0, message: [0; 1020] }
 }
 
 fn read(ptr: *const std::ffi::c_char) -> String {
@@ -94,8 +107,7 @@ fn every_error_code_has_its_status() {
     ];
     for (code, want) in rows {
         let name = format!("{code:?}");
-        assert_eq!(status(|| Err(Error::new(code, name.clone()))), want, "{name}");
-        assert_eq!(last_error(), name);
+        assert_eq!(outcome(|| Err(Error::new(code, name.clone()))), (want, want, name));
     }
 }
 
@@ -105,21 +117,25 @@ fn a_panic_stays_inside_and_is_reported() {
     let rows: [(&str, Call, &str); 2] =
         [("str", || panic!("boom"), "boom"), ("formatted", || panic!("boom {}", 2), "boom 2")];
     for (name, call, message) in rows {
-        assert_eq!(status(call), VM_INTERNAL, "{name}");
-        assert_eq!(last_error(), format!("vocal-mage panicked: {message}"), "{name}");
+        assert_eq!(outcome(call), (VM_INTERNAL, VM_INTERNAL, format!("vocal-mage panicked: {message}")), "{name}");
     }
 }
 
 #[test]
-fn the_last_error_belongs_to_its_thread() {
-    set_last_error("mine\0still mine");
-    thread::spawn(|| {
-        assert_eq!(last_error(), "", "a new thread has no error");
-        set_last_error("theirs");
-    })
-    .join()
-    .unwrap();
-    assert_eq!(last_error(), "mine\u{fffd}still mine");
+fn an_error_says_all_it_can_hold() {
+    let long = |message: &str| outcome(|| Err(Error::new(ErrorCode::Model, message))).2;
+    let rows = [
+        ("short", "a\0b".to_owned(), "a\u{fffd}b".to_owned()),
+        ("just fits", "a".repeat(1019), "a".repeat(1019)),
+        ("one too many", "a".repeat(1020), "a".repeat(1016) + "..."),
+        ("never half a character", "é".repeat(600), "é".repeat(508) + "..."),
+    ];
+    for (name, message, want) in rows {
+        assert_eq!(long(&message), want, "{name}");
+    }
+    assert_eq!(outcome(|| Ok(VM_TIMEOUT)), (VM_TIMEOUT, VM_OK, String::new()), "success leaves nothing behind");
+    // SAFETY: NULL is allowed, and refused.
+    assert_eq!(unsafe { status(ptr::null_mut(), || panic!("not called")) }, VM_INVALID_ARGUMENT);
 }
 
 /// A config as a later version would see it: `added` came after the first version.
@@ -145,8 +161,8 @@ fn struct_size_decides_what_is_read() {
         ("one byte short of the first version", 2 * WORD - 1, None),
         ("the first version: the tail is zero", 2 * WORD, Some(0)),
         ("this version", 3 * WORD, Some(7)),
-        ("a later version: the rest is ignored", 4 * WORD, Some(7)),
-        ("absurdly large", usize::MAX, Some(7)),
+        ("a later version, with a field this one does not know", 4 * WORD, None),
+        ("absurdly large", usize::MAX, None),
     ];
     for (name, struct_size, want) in rows {
         // The fourth word stands for a field this version does not know.
@@ -210,7 +226,7 @@ fn echo(kind: InputKind) -> vm_session {
 fn next(session: &vm_session, timeout_ms: i32) -> (vm_status, Option<&vm_event>) {
     let mut event = ptr::null();
     // SAFETY: a live session and a writable pointer.
-    let status = unsafe { vm_next(session, timeout_ms, &mut event) };
+    let status = unsafe { vm_next(session, timeout_ms, &mut event, &mut no_error()) };
     // SAFETY: NULL, or valid until the next read, and every caller is done with it by then.
     (status, unsafe { event.as_ref() })
 }
@@ -222,16 +238,19 @@ fn bits(event: &vm_event) -> Vec<u32> {
 }
 
 #[test]
-fn audio_passes_through_whatever_the_samples_are() {
+fn audio_passes_through_and_what_is_not_a_number_is_refused() {
     let session = echo(InputKind::Audio);
-    let floats = [0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -0.0];
+    let floats = [0.5, f32::MAX, -0.0];
     let ints = [i16::MIN, 0, 16384];
     // SAFETY: live session, and the lengths of the arrays.
     unsafe {
-        assert_eq!(vm_push_f32(&session, floats.as_ptr(), floats.len()), VM_OK);
-        assert_eq!(vm_push_f32(&session, ptr::null(), 0), VM_OK, "no samples need no pointer");
-        assert_eq!(vm_push_i16(&session, ints.as_ptr(), ints.len()), VM_OK);
-        assert_eq!(vm_finish(&session), VM_OK);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(vm_push_f32(&session, [0.0, bad].as_ptr(), 2, &mut no_error()), VM_INVALID_ARGUMENT);
+        }
+        assert_eq!(vm_push_f32(&session, floats.as_ptr(), floats.len(), &mut no_error()), VM_OK);
+        assert_eq!(vm_push_f32(&session, ptr::null(), 0, &mut no_error()), VM_OK, "no samples need no pointer");
+        assert_eq!(vm_push_i16(&session, ints.as_ptr(), ints.len(), &mut no_error()), VM_OK);
+        assert_eq!(vm_finish(&session, &mut no_error()), VM_OK);
     }
     for want in [&floats[..], &[-1.0, 0.0, 0.5]] {
         let (status, event) = next(&session, -1);
@@ -252,22 +271,27 @@ fn text_comes_back_and_the_session_moves_on() {
     assert!(status == VM_TIMEOUT && event.is_none(), "nothing to read yet");
     let push = |text: &[u8]| {
         // SAFETY: live session and the slice's length.
-        unsafe { vm_push_text(&session, text.as_ptr().cast(), text.len()) }
+        unsafe { vm_push_text(&session, text.as_ptr().cast(), text.len(), &mut no_error()) }
     };
     assert_eq!(push("héllo".as_bytes()), VM_OK);
     let (status, event) = next(&session, 5000);
     assert_eq!(status, VM_OK);
     assert_eq!(read(event.unwrap().text), "héllo");
     // (name, call, status)
-    let rows: [(&str, &dyn Fn() -> vm_status, vm_status); 7] = [
+    let rows: [(&str, &dyn Fn() -> vm_status, vm_status); 8] = [
+        ("a NUL inside", &|| push(b"a\0b"), VM_INVALID_ARGUMENT),
         ("half a character", &|| push(&"é".as_bytes()[..1]), VM_INVALID_ARGUMENT),
         // SAFETY: rejected before the pointer is read.
-        ("endless text", &|| unsafe { vm_push_text(&session, c"".as_ptr(), usize::MAX) }, VM_INVALID_ARGUMENT),
+        (
+            "endless text",
+            &|| unsafe { vm_push_text(&session, c"".as_ptr(), usize::MAX, &mut no_error()) },
+            VM_INVALID_ARGUMENT,
+        ),
         // SAFETY: live session and one sample.
-        ("audio into text", &|| unsafe { vm_push_f32(&session, &0.0, 1) }, VM_INVALID_ARGUMENT),
+        ("audio into text", &|| unsafe { vm_push_f32(&session, &0.0, 1, &mut no_error()) }, VM_INVALID_ARGUMENT),
         ("timeout below -1", &|| next(&session, -2).0, VM_INVALID_ARGUMENT),
         // SAFETY: live session.
-        ("finish", &|| unsafe { vm_finish(&session) }, VM_OK),
+        ("finish", &|| unsafe { vm_finish(&session, &mut no_error()) }, VM_OK),
         ("push after finish", &|| push(b"late"), VM_INVALID_STATE),
         ("read the end", &|| next(&session, -1).0, VM_OK),
     ];
@@ -276,7 +300,7 @@ fn text_comes_back_and_the_session_moves_on() {
     }
     assert_eq!(next(&session, -1).0, VM_END);
     // SAFETY: live session.
-    assert_eq!(unsafe { vm_cancel(&session) }, VM_OK, "cancel after the end is a no-op");
+    assert_eq!(unsafe { vm_cancel(&session, &mut no_error()) }, VM_OK, "cancel after the end is a no-op");
     assert_eq!(next(&session, 0).0, VM_END);
 }
 
@@ -376,7 +400,7 @@ fn push_next_finish_and_cancel_race_safely() {
                 let mut accepted = 0;
                 loop {
                     // SAFETY: a live session and the literal's length.
-                    match unsafe { vm_push_text(&session, c"word".as_ptr(), 4) } {
+                    match unsafe { vm_push_text(&session, c"word".as_ptr(), 4, &mut no_error()) } {
                         VM_OK => accepted += 1,
                         VM_WOULD_BLOCK => thread::yield_now(),
                         status => {
@@ -405,7 +429,9 @@ fn push_next_finish_and_cancel_race_safely() {
             });
             thread::sleep(Duration::from_micros(round * 5));
             // SAFETY: a live session.
-            let status = unsafe { if cancel { vm_cancel(&session) } else { vm_finish(&session) } };
+            let status = unsafe {
+                if cancel { vm_cancel(&session, &mut no_error()) } else { vm_finish(&session, &mut no_error()) }
+            };
             assert_eq!(status, VM_OK);
             (pusher.join().unwrap(), reader.join().unwrap())
         });
@@ -425,9 +451,9 @@ fn a_session_is_freed_in_any_state() {
     let rows: [Leave; 4] = [
         |_| {},
         // SAFETY: live session and one byte.
-        |s| assert_eq!(unsafe { vm_push_text(s, c"a".as_ptr(), 1) }, VM_OK),
+        |s| assert_eq!(unsafe { vm_push_text(s, c"a".as_ptr(), 1, &mut no_error()) }, VM_OK),
         // SAFETY: live session.
-        |s| assert_eq!(unsafe { vm_finish(s) }, VM_OK),
+        |s| assert_eq!(unsafe { vm_finish(s, &mut no_error()) }, VM_OK),
         |s| assert_eq!(next(s, 0).0, VM_TIMEOUT),
     ];
     for leave in rows {

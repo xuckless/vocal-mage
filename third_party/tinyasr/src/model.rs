@@ -1453,14 +1453,7 @@ fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
 impl Model {
 }
 
-/// Most tokens emitted on one encoder frame in greedy search (from the MAX_SYMBOLS env var in std builds).
-#[cfg(feature = "std")]
-static MAX_SYMBOLS_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-#[cfg(feature = "std")]
-fn max_symbols() -> usize {
-    *MAX_SYMBOLS_ENV.get_or_init(|| std::env::var("MAX_SYMBOLS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
-}
-#[cfg(not(feature = "std"))]
+/// Most tokens emitted on one encoder frame in greedy search.
 fn max_symbols() -> usize {
     3
 }

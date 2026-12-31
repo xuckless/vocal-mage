@@ -79,6 +79,9 @@ pub unsafe fn write_text(value: &str, out: *mut c_char, cap: usize) -> Result<()
     Ok(())
 }
 
+/// Larger than any config will ever be, so a wild `struct_size` is caught before it is read.
+const MAX_SIZE: usize = 4096;
+
 /// A config struct of the header.
 ///
 /// # Safety
@@ -93,20 +96,21 @@ macro_rules! config {
     ($($name:ident ends with $last:ident: $type:ty,)*) => {$(
         // SAFETY: `repr(C)`, `struct_size` first, and only integers and raw pointers.
         unsafe impl Config for $name {
-            const FIRST_SIZE: usize = offset_of!($name, $last) + size_of::<$type>();
+            const FIRST_SIZE: usize = (offset_of!($name, $last) + size_of::<$type>()).next_multiple_of(align_of::<$name>());
         }
     )*};
 }
 
 config! {
-    vm_model_config ends with dir: *const c_char,
+    vm_model_config ends with threads: u32,
     vm_stt_config ends with context_len: usize,
-    vm_tts_config ends with voice: *const c_char,
+    vm_tts_config ends with seed: u64,
     vm_clean_config ends with language: *const c_char,
-    vm_fetch_config ends with cache_dir: *const c_char,
+    vm_fetch_config ends with proxy: *const c_char,
 }
 
-/// The caller's config in this version's layout: a shorter one is padded with zeros, a longer one is cut.
+/// The caller's config in this version's layout. A shorter one is padded with zeros. A longer one comes from a later
+/// version: whatever it sets that this version does not know is an error, never passed over.
 ///
 /// # Safety
 /// `ptr` is NULL or an aligned struct whose first `struct_size` bytes are readable.
@@ -118,6 +122,14 @@ pub unsafe fn config<T: Config>(ptr: *const T) -> Result<T> {
     let size = unsafe { ptr.cast::<usize>().read() };
     if size < T::FIRST_SIZE {
         return Err(invalid(format!("struct_size is {size}, less than {}", T::FIRST_SIZE)));
+    }
+    if size > MAX_SIZE {
+        return Err(invalid(format!("struct_size is {size}, more than any config")));
+    }
+    // SAFETY: the caller's struct holds `size` bytes.
+    let mut unknown = (size_of::<T>()..size).map(|at| unsafe { ptr.cast::<u8>().add(at).read() });
+    if unknown.any(|byte| byte != 0) {
+        return Err(invalid("the config sets a field that this version of the library does not know"));
     }
     let mut out = MaybeUninit::<T>::zeroed();
     // SAFETY: the caller's struct holds `size` bytes and ours `size_of::<T>()`; no more than the smaller is copied.

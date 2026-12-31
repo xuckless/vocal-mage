@@ -18,6 +18,8 @@ const (
 	speaker  = "phonon-31m-en"
 )
 
+var english = ListenOptions{Language: "en", SampleRate: 16000, Context: []string{}}
+
 func TestHeader(t *testing.T) {
 	if got := LibraryABIVersion(); got != ABIVersion {
 		t.Errorf("library ABI %d, header %d", got, ABIVersion)
@@ -71,8 +73,42 @@ func TestLoadErrors(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			_, err := LoadModel(context.Background(), row.id, LoadOptions{Dir: row.dir})
+			_, err := LoadModel(LoadOptions{ID: row.id, Dir: row.dir, Threads: 1})
 			wantError(t, err, row.want)
+		})
+	}
+}
+
+// Every zero value that says nothing is rejected, naming the field, before anything else happens.
+func TestMissingOptions(t *testing.T) {
+	model := &Model{&handle{}}
+	load := func(o LoadOptions) error { _, err := LoadModel(o); return err }
+	fetch := func(o FetchOptions) error { _, _, err := FetchModel(context.Background(), o); return err }
+	listen := func(o ListenOptions) error { _, err := model.Listen(o); return err }
+	speak := func(o SpeakOptions) error { _, err := model.Speak(o); return err }
+	rows := []struct {
+		name, field string
+		err         error
+	}{
+		{"load id", "ID", load(LoadOptions{Dir: "d", Threads: 1})},
+		{"load dir", "Dir", load(LoadOptions{ID: listener, Threads: 1})},
+		{"load threads", "Threads", load(LoadOptions{ID: listener, Dir: "d"})},
+		{"fetch id", "ID", fetch(FetchOptions{CacheDir: "d", Proxy: Direct})},
+		{"fetch cache", "CacheDir", fetch(FetchOptions{ID: listener, Proxy: Direct})},
+		{"fetch proxy", "Proxy", fetch(FetchOptions{ID: listener, CacheDir: "d"})},
+		{"language", "Language", listen(ListenOptions{SampleRate: 16000, Context: []string{}})},
+		{"sample rate", "SampleRate", listen(ListenOptions{Language: "en", Context: []string{}})},
+		{"context", "Context", listen(ListenOptions{Language: "en", SampleRate: 16000})},
+		{"voice", "Voice", speak(SpeakOptions{Language: "en"})},
+		{"clean language", "Language", func() error { _, err := model.Clean(CleanOptions{}); return err }()},
+		{"allowed", "allowed", func() error { _, _, err := model.DetectLanguage(nil, 16000, nil); return err }()},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			wantError(t, row.err, ErrInvalidArgument)
+			if row.err == nil || !strings.Contains(row.err.Error(), row.field) {
+				t.Errorf("%v does not name %s", row.err, row.field)
+			}
 		})
 	}
 }
@@ -80,14 +116,17 @@ func TestLoadErrors(t *testing.T) {
 func TestClosed(t *testing.T) {
 	model := &Model{&handle{}}
 	session := &Session{&handle{}, make(chan struct{}, 1)}
+	voice := SpeakOptions{Language: "en", Voice: "v"}
 	rows := []struct {
 		name string
 		call func() error
 	}{
-		{"listen", func() error { _, err := model.Listen(ListenOptions{Language: "en"}); return err }},
-		{"speak", func() error { _, err := model.Speak(SpeakOptions{Language: "en"}); return err }},
+		{"transcribe", func() error { _, err := model.Transcribe(nil, english); return err }},
+		{"synthesize", func() error { _, err := model.Synthesize("a", voice); return err }},
+		{"listen", func() error { _, err := model.Listen(english); return err }},
+		{"speak", func() error { _, err := model.Speak(voice); return err }},
 		{"clean", func() error { _, err := model.Clean(CleanOptions{Language: "en"}); return err }},
-		{"detect", func() error { _, _, err := model.DetectLanguage(nil, 16000); return err }},
+		{"detect", func() error { _, _, err := model.DetectLanguage(nil, 16000, []string{}); return err }},
 		{"push f32", func() error { return session.PushFloat32([]float32{0}) }},
 		{"push i16", func() error { return session.PushInt16([]int16{0}) }},
 		{"push text", func() error { return session.PushText("a") }},
@@ -111,12 +150,23 @@ func load(t *testing.T, id string) *Model {
 	if root == "" {
 		t.Skip("VOCAL_MAGE_MODELS is not set")
 	}
-	model, err := LoadModel(context.Background(), id, LoadOptions{Dir: filepath.Join(root, id)})
+	model, err := LoadModel(LoadOptions{ID: id, Dir: filepath.Join(root, id), Threads: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { model.Close() })
 	return model
+}
+
+func speech(t *testing.T) SpeakOptions {
+	t.Helper()
+	for _, m := range Catalogue() {
+		if m.ID == speaker && len(m.Voices) > 0 {
+			return SpeakOptions{Language: "en", Voice: m.Voices[0].ID, Seed: 0}
+		}
+	}
+	t.Fatal("no voice for " + speaker)
+	return SpeakOptions{}
 }
 
 func opened(t *testing.T) func(*Session, error) *Session {
@@ -173,10 +223,59 @@ func clip(t *testing.T, name string) []int16 {
 	return nil
 }
 
+func wantWords(t *testing.T, words []Word) {
+	t.Helper()
+	var said strings.Builder
+	for _, w := range words {
+		said.WriteString(" " + strings.ToLower(w.Text))
+	}
+	for _, word := range []string{"someone", "thousands", "miles", "satellite"} {
+		if !strings.Contains(said.String(), word) {
+			t.Errorf("%q is missing from %q", word, said.String())
+		}
+	}
+}
+
+func wantSpeech(t *testing.T, samples []float32, rate uint32) {
+	t.Helper()
+	if rate != 24000 {
+		t.Errorf("sample rate %d", rate)
+	}
+	var peak float32
+	for _, x := range samples {
+		peak = max(peak, x, -x)
+	}
+	if peak < 0.01 {
+		t.Errorf("silent: peak %v", peak)
+	}
+}
+
 func TestTranscribe(t *testing.T) {
 	model := load(t, listener)
 	pcm := clip(t, "en.wav")
-	session := opened(t)(model.Listen(ListenOptions{Language: "en", SampleRate: 16000}))
+	floats := make([]float32, len(pcm))
+	for i, x := range pcm {
+		floats[i] = float32(x) / 32768
+	}
+	transcript, err := model.Transcribe(floats, english)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWords(t, transcript.Words)
+}
+
+func TestSynthesize(t *testing.T) {
+	out, err := load(t, speaker).Synthesize("Hello there. How are you?", speech(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSpeech(t, out.Samples, out.SampleRate)
+}
+
+func TestListen(t *testing.T) {
+	model := load(t, listener)
+	pcm := clip(t, "en.wav")
+	session := opened(t)(model.Listen(english))
 
 	heard := make(chan []Event)
 	go func() { heard <- drain(t, session) }()
@@ -200,55 +299,43 @@ func TestTranscribe(t *testing.T) {
 	wantError(t, session.PushInt16(pcm[:1600]), ErrInvalidState)
 
 	all := <-heard
-	var said strings.Builder
+	var words []Word
 	done := 0
 	for _, event := range all {
 		switch e := event.(type) {
 		case Commit:
-			for _, w := range e.Words {
-				said.WriteString(" " + strings.ToLower(w.Text))
-			}
+			words = append(words, e.Words...)
 		case Done:
 			done++
 		}
 	}
-	for _, word := range []string{"someone", "thousands", "miles", "satellite"} {
-		if !strings.Contains(said.String(), word) {
-			t.Errorf("%q is missing from %q", word, said.String())
-		}
-	}
+	wantWords(t, words)
 	if done != 1 || len(all) == 0 || all[len(all)-1] != Event(Done{}) {
 		t.Errorf("want one Done, last; got %d in %d events", done, len(all))
 	}
 }
 
 func TestSpeak(t *testing.T) {
-	session := opened(t)(load(t, speaker).Speak(SpeakOptions{Language: "en"}))
+	session := opened(t)(load(t, speaker).Speak(speech(t)))
 	if err := errors.Join(session.PushText("Hello there. How are you?"), session.Finish()); err != nil {
 		t.Fatal(err)
 	}
 	all := drain(t, session)
-	var peak float32
+	var samples []float32
+	var rate uint32
 	for _, event := range all {
 		if e, ok := event.(Audio); ok {
-			if e.SampleRate != 24000 {
-				t.Errorf("sample rate %d", e.SampleRate)
-			}
-			for _, x := range e.Samples {
-				peak = max(peak, x, -x)
-			}
+			samples, rate = append(samples, e.Samples...), e.SampleRate
 		}
 	}
-	if peak < 0.01 {
-		t.Errorf("silent: peak %v", peak)
-	}
+	wantSpeech(t, samples, rate)
 	if len(all) == 0 || all[len(all)-1] != Event(Done{}) {
 		t.Errorf("did not end with Done")
 	}
 }
 
 func TestCancel(t *testing.T) {
-	session := opened(t)(load(t, speaker).Speak(SpeakOptions{Language: "en"}))
+	session := opened(t)(load(t, speaker).Speak(speech(t)))
 	if err := errors.Join(session.PushText("Hello there. How are you?"), session.Cancel()); err != nil {
 		t.Fatal(err)
 	}
@@ -260,15 +347,15 @@ func TestCancel(t *testing.T) {
 
 func TestListenErrors(t *testing.T) {
 	model := load(t, listener)
-	_, err := model.Listen(ListenOptions{Language: "xx", SampleRate: 16000})
+	_, err := model.Listen(ListenOptions{Language: "xx", SampleRate: 16000, Context: []string{}})
 	wantError(t, err, ErrInvalidArgument)
-	session := opened(t)(model.Listen(ListenOptions{Language: "en", SampleRate: 16000}))
+	session := opened(t)(model.Listen(english))
 	wantError(t, session.PushText("hello"), ErrInvalidArgument)
 }
 
 func TestWaiting(t *testing.T) {
 	model := load(t, listener)
-	session := opened(t)(model.Listen(ListenOptions{Language: "en", SampleRate: 16000}))
+	session := opened(t)(model.Listen(english))
 
 	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
