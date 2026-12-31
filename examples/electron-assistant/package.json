@@ -1,0 +1,17 @@
+{
+  "name": "vocal-mage-electron-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "vocal-mage": "file:../../bindings/node"
+  },
+  "devDependencies": {
+    "electron": "^45.8.3"
+  }
+}
