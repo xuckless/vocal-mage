@@ -23,7 +23,7 @@
     "test:bun": "bun test ./test/suite.test.js"
   },
   "devDependencies": {
-    "node-gyp": "11.5.0"
+    "node-gyp": "13.2.0"
   },
   "optionalDependencies": {
     "vocal-mage-darwin-arm64": "1.1.0",
