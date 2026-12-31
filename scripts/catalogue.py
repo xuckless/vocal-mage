@@ -80,8 +80,8 @@ POCKET_VOICES = {  # id -> (native language, license, credit)
 COMMON_VOICES = ["alba", "anna", "marius", "charles"]
 
 
-def fetch(url, headers={}):
-    request = urllib.request.Request(url, headers={"User-Agent": "vocal-mage-catalogue", **headers})
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "vocal-mage-catalogue"})
     return urllib.request.urlopen(request, timeout=60)
 
 

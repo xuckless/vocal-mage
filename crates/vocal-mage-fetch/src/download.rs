@@ -15,7 +15,7 @@ use vocal_mage::{Error, ErrorCode, Event, Result};
 
 pub(crate) const CHUNK: usize = 256 * 1024;
 /// For each network wait, so a dead connection cannot hold up a cancel for longer.
-const TIMEOUT: Duration = Duration::from_secs(15);
+const TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct FetchTask {
